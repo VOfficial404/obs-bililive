@@ -23,20 +23,26 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 
 namespace bililive {
 
-void applyStreamTarget(const QString &server, const QString &streamKey)
+bool applyStreamTarget(const QString &server, const QString &streamKey)
 {
 	obs_data_t *settings = obs_data_create();
+	if (!settings)
+		return false;
 	obs_data_set_string(settings, "server", server.toUtf8().constData());
 	obs_data_set_string(settings, "key", streamKey.toUtf8().constData());
 	obs_data_set_bool(settings, "use_auth", false);
 
 	obs_service_t *service = obs_service_create("rtmp_custom", "bililive", settings, nullptr);
+	obs_data_release(settings);
+	if (!service)
+		return false;
 	// The frontend keeps its own reference.
 	obs_frontend_set_streaming_service(service);
-	obs_frontend_save_streaming_service();
-
+	const bool installed = obs_frontend_get_streaming_service() == service;
+	if (installed)
+		obs_frontend_save_streaming_service();
 	obs_service_release(service);
-	obs_data_release(settings);
+	return installed;
 }
 
 } // namespace bililive

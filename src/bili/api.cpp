@@ -71,6 +71,9 @@ ApiResult parseEnvelope(const HttpResponse &response)
 	if (!response.error.isEmpty())
 		return localFailure(kNetworkError, response.error);
 
+	if (response.status < 200 || response.status >= 300)
+		return localFailure(kBadResponse, QStringLiteral("HTTP %1").arg(response.status));
+
 	QJsonParseError parseError;
 	const QJsonDocument document = QJsonDocument::fromJson(response.body, &parseError);
 	if (parseError.error != QJsonParseError::NoError || !document.isObject())
@@ -94,6 +97,16 @@ bool isDanmuHost(const QString &host)
 		QStringLiteral(R"(\A(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z0-9]+\z)"));
 	return host.size() <= 253 && host.endsWith(QLatin1String(".bilibili.com"), Qt::CaseInsensitive) &&
 	       kDnsName.match(host).hasMatch();
+}
+
+bool isBilibiliQrUrl(const QString &text)
+{
+	if (text.isEmpty() || text.size() > 4096 || text.contains(QChar::Null) || text.contains(QLatin1Char('\\')))
+		return false;
+	const QUrl url(text, QUrl::StrictMode);
+	return url.isValid() && url.scheme() == QLatin1String("https") && url.port(443) == 443 &&
+	       !url.authority().contains(QLatin1Char('@')) &&
+	       (url.host() == QLatin1String("bilibili.com") || isDanmuHost(url.host()));
 }
 
 QByteArray Credentials::cookieHeader() const
@@ -129,7 +142,7 @@ Credentials BiliApi::credentials() const
 
 ApiResult BiliApi::perform(const HttpRequest &request) const
 {
-	return parseEnvelope(httpPerform(request));
+	return parseEnvelope(transport_(request));
 }
 
 HttpRequest BiliApi::webRequest(const QByteArray &url) const
@@ -223,7 +236,7 @@ QrCode BiliApi::generateLoginQr()
 	const QJsonObject data = qr.result.object();
 	qr.url = data.value(QLatin1String("url")).toString();
 	qr.key = data.value(QLatin1String("qrcode_key")).toString();
-	if (qr.result.ok() && (qr.url.isEmpty() || qr.key.isEmpty()))
+	if (qr.result.ok() && (!isBilibiliQrUrl(qr.url) || qr.key.isEmpty()))
 		qr.result = localFailure(kBadResponse, QStringLiteral("qrcode/generate returned no QR code"));
 	return qr;
 }
@@ -235,7 +248,7 @@ QrPoll BiliApi::pollLoginQr(const QString &key)
 	HttpRequest request = webRequest("https://passport.bilibili.com/x/passport-login/web/qrcode/poll?qrcode_key=" +
 					 queryValue(key));
 	request.redirects = RedirectPolicy::BilibiliLogin;
-	const HttpResponse response = httpPerform(request);
+	const HttpResponse response = transport_(request);
 	poll.result = parseEnvelope(response);
 	if (!poll.result.ok())
 		return poll;
@@ -428,7 +441,7 @@ QByteArray BiliApi::downloadImage(const QString &url)
 	request.url = parsed.toEncoded();
 	request.userAgent = kWebUserAgent;
 	request.redirects = RedirectPolicy::None;
-	const HttpResponse response = httpPerform(request);
+	const HttpResponse response = transport_(request);
 	return response.error.isEmpty() && response.status == 200 ? response.body : QByteArray();
 }
 
@@ -483,15 +496,10 @@ StartLiveResult BiliApi::startLive(qint64 roomId, int areaId)
 
 	StartLiveResult start;
 	start.result = perform(request);
-	const QJsonObject data = start.result.object();
-	if (start.result.code == kFaceAuthRequired) {
-		start.faceAuthUrl = data.value(QLatin1String("qr")).toString();
-		return start;
-	}
 	if (!start.result.ok())
 		return start;
 
-	const QJsonObject rtmp = data.value(QLatin1String("rtmp")).toObject();
+	const QJsonObject rtmp = start.result.object().value(QLatin1String("rtmp")).toObject();
 	start.server = rtmp.value(QLatin1String("addr")).toString();
 	start.streamKey = rtmp.value(QLatin1String("code")).toString();
 	if (start.server.isEmpty() || start.streamKey.isEmpty())
@@ -516,22 +524,6 @@ ApiResult BiliApi::stopLive(qint64 roomId, long timeoutSeconds)
 	request.post = true;
 	request.body = encodeForm(sortedParams(std::move(params)));
 	request.timeoutSeconds = timeoutSeconds;
-	return perform(request);
-}
-
-ApiResult BiliApi::faceAuthStatus(qint64 roomId)
-{
-	const Credentials session = credentials();
-	const QString &csrf = session.biliJct;
-	HttpRequest request =
-		livehimeRequest("https://api.live.bilibili.com/xlive/app-blink/v1/preLive/IsUserIdentifiedByFaceAuth",
-				livehimeVersion(), session);
-	request.post = true;
-	request.body = encodeForm({{QStringLiteral("room_id"), QString::number(roomId)},
-				   {QStringLiteral("face_auth_code"), QString::number(kFaceAuthRequired)},
-				   {QStringLiteral("csrf_token"), csrf},
-				   {QStringLiteral("csrf"), csrf},
-				   {QStringLiteral("visit_id"), QString()}});
 	return perform(request);
 }
 

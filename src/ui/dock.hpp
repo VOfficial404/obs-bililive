@@ -21,13 +21,13 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 #include "async.hpp"
 #include "bili/api.hpp"
 #include "danmaku/client.hpp"
+#include "danmaku/local-echo.hpp"
 #include "settings.hpp"
 
 #include <obs-frontend-api.h>
 #include <obs-hotkey.h>
 
 #include <QElapsedTimer>
-#include <QList>
 #include <QPointer>
 #include <QTimer>
 #include <QWidget>
@@ -57,8 +57,6 @@ public:
 	~BiliDock() override;
 
 private:
-	enum class QrPurpose { None, Login, FaceAuth };
-
 	static void onFrontendEvent(enum obs_frontend_event event, void *data);
 	void onStreamingStopped();
 	void onExit();
@@ -77,9 +75,13 @@ private:
 	void storeHotkeys();
 	static void onOverlayHotkey(void *data, obs_hotkey_id id, obs_hotkey_t *hotkey, bool pressed);
 
+	enum class QrPurpose { Login, FaceAuth };
 	void beginLogin();
-	void openQrDialog(QrPurpose purpose, const QString &title, const QString &hint, const QString &content);
-	void pollQr();
+	void pollLogin(const QString &key);
+	void beginFaceAuth(const bili::StartLiveResult &start, int areaId);
+	void pollFaceAuth(const bili::FaceAuthChallenge &challenge, qint64 roomId, int areaId);
+	QrDialog *openQrDialog(QrPurpose purpose);
+	void showLoginStatus(const QString &text);
 	void closeQrDialog();
 	void logout();
 	// Switches to a fresh BiliApi for these credentials: requests still running for the previous account keep
@@ -88,12 +90,14 @@ private:
 	void loadAccount();
 	// Re-enables what waits on a request that bumping session_ drops; see runForAccount().
 	void resetPending();
+	void clearRoom();
 	void createRoom();
 
 	void populateAreas();
 	void populateChildAreas(int selectAreaId);
 
 	void startLive();
+	void submitStart(int areaId, bool verified);
 	void stopLive();
 	void saveTitle();
 	void saveNews();
@@ -101,7 +105,9 @@ private:
 	void setCoverImage(const QImage &image);
 	void chooseCover();
 	void sendDanmaku();
+	void setPendingSend(const QString &text);
 
+	void updateControls();
 	void setLive(bool live);
 	void setBusy(bool busy, const QString &status = {});
 	void persist();
@@ -155,11 +161,9 @@ private:
 	qint64 likes_ = -1;
 	qint64 followers_ = -1;
 
-	QrPurpose qrPurpose_ = QrPurpose::None;
 	QPointer<QrDialog> qrDialog_;
-	QString qrKey_;
-	quint64 qrFlow_ = 0; // bumped per QR flow; results of an older flow are dropped
-	QTimer qrTimer_;
+	quint64 coverRevision_ = 0;
+	bool exiting_ = false;
 
 	// Feed rows waiting for the next flush; the text views relayout once per batch instead of once per row.
 	QStringList pendingAll_;
@@ -167,14 +171,9 @@ private:
 	QStringList pendingSuperChats_;
 	QTimer feedTimer_;
 	QElapsedTimer feedClock_; // since the last flush
-	// Danmaku sent from the dock, shown at once; the server's copy of each is skipped when it arrives.
-	struct LocalEcho {
-		QString text;
-		qint64 sentMs = 0; // on echoClock_
-	};
-	QList<LocalEcho> localEchoes_;
+	danmaku::LocalEchoes localEchoes_;
 	QElapsedTimer echoClock_;
-	bool qrPollInFlight_ = false;
+	QTimer echoExpiry_;
 	quint64 session_ = 0; // bumped by logout() and loadAccount(), see runForAccount()
 
 	QStackedWidget *pages_ = nullptr;
@@ -201,11 +200,13 @@ private:
 	QTextBrowser *feedSuperChats_ = nullptr; // Super Chats only
 	QLineEdit *sendEdit_ = nullptr;
 	QPushButton *sendButton_ = nullptr;
+	QLabel *sendPending_ = nullptr;
 	QPushButton *coverButton_ = nullptr;
 
 	std::unique_ptr<DanmakuOverlay> overlay_; // top-level on purpose, see DanmakuOverlay
 	QMenu *menu_ = nullptr;                   // shared by the ⋯ button and the menu bar
-	QAction *liveAction_ = nullptr;           // go live / end broadcast in the shared menu
+	QAction *logoutAction_ = nullptr;
+	QAction *liveAction_ = nullptr; // go live / end broadcast in the shared menu
 	QAction *overlayShowAction_ = nullptr;
 	QAction *overlayLockAction_ = nullptr;
 	QTimer overlayGeometryTimer_;

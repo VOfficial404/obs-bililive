@@ -6,7 +6,7 @@ project(${_name} VERSION ${_version})
 
 option(ENABLE_FRONTEND_API "Use obs-frontend-api for UI functionality" ON)
 option(ENABLE_QT "Use Qt functionality" ON)
-option(ENABLE_TESTS "Build unit tests for the protocol code" OFF)
+option(ENABLE_TESTS "Build offline protocol and QR dialog tests" OFF)
 
 if(NOT ENABLE_FRONTEND_API OR NOT ENABLE_QT)
   message(FATAL_ERROR "${_name} is a dock plugin and requires ENABLE_FRONTEND_API and ENABLE_QT")
@@ -35,6 +35,7 @@ target_sources(
   bililive-core
   PRIVATE
     src/bili/api.cpp
+    src/bili/face-auth.cpp
     src/bili/http.cpp
     src/bili/sign.cpp
     src/danmaku/client.cpp
@@ -79,6 +80,7 @@ target_sources(
     src/settings.cpp
     src/stream-control.cpp
     src/ui/dock.cpp
+    src/ui/dock-qr.cpp
     src/ui/overlay.cpp
     src/ui/qr-dialog.cpp
 )
@@ -92,4 +94,17 @@ if(ENABLE_TESTS)
   target_link_libraries(bililive-tests PRIVATE bililive-core Qt6::Test)
   set_target_properties(bililive-tests PROPERTIES AUTOMOC ON)
   add_test(NAME bililive-tests COMMAND bililive-tests)
+
+  foreach(suite IN ITEMS echo face-auth)
+    add_executable(bililive-${suite}-tests tests/test-${suite}.cpp)
+    target_link_libraries(bililive-${suite}-tests PRIVATE bililive-core Qt6::Test)
+    set_target_properties(bililive-${suite}-tests PROPERTIES AUTOMOC ON)
+    add_test(NAME bililive-${suite}-tests COMMAND bililive-${suite}-tests)
+  endforeach()
+
+  add_executable(bililive-qr-tests tests/test-qr-dialog.cpp src/ui/qr-dialog.cpp)
+  target_include_directories(bililive-qr-tests PRIVATE src)
+  target_link_libraries(bililive-qr-tests PRIVATE Qt6::Test Qt6::Widgets qrcodegen)
+  set_target_properties(bililive-qr-tests PROPERTIES AUTOMOC ON)
+  add_test(NAME bililive-qr-tests COMMAND bililive-qr-tests -platform offscreen)
 endif()

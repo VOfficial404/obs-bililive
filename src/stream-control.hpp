@@ -23,6 +23,6 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 namespace bililive {
 
 // Points OBS's stream settings at the given RTMP server and key, and saves them.
-void applyStreamTarget(const QString &server, const QString &streamKey);
+bool applyStreamTarget(const QString &server, const QString &streamKey);
 
 } // namespace bililive

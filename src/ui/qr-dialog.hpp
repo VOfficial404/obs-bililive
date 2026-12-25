@@ -19,24 +19,41 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 #pragma once
 
 #include <QDialog>
+#include <QTimer>
 
 class QLabel;
 
 namespace bililive {
 
-// Shows a QR code for the Bilibili app to scan, with a status line underneath.
+// Each dialog owns one polling session. A reply schedules the next request, so polls never overlap.
 class QrDialog : public QDialog {
 	Q_OBJECT
 
 public:
-	QrDialog(const QString &title, const QString &hint, QWidget *parent = nullptr);
+	enum Result { Expired = 2, Failed, ConnectionLost, LoginExpired, TooLong };
 
+	QrDialog(const QString &title, const QString &hint, const QString &cancel, QWidget *parent = nullptr,
+		 int timeoutMs = 180000);
+
+	bool active() const;
 	void setContent(const QString &text);
 	void setStatus(const QString &status);
+	void pollAgain(const QString &status, bool networkError = false);
+	void done(int result) override;
+
+signals:
+	void pollRequested();
+
+protected:
+	void showEvent(QShowEvent *event) override;
 
 private:
 	QLabel *image_;
 	QLabel *status_;
+	QTimer poll_;
+	QTimer expiry_;
+	int failures_ = 0;
+	bool finished_ = false;
 };
 
 } // namespace bililive

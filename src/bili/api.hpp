@@ -26,7 +26,9 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 #include <QString>
 #include <QVector>
 
+#include <functional>
 #include <mutex>
+#include <utility>
 
 namespace bililive::bili {
 
@@ -107,8 +109,21 @@ struct StartLiveResult {
 	ApiResult result;
 	QString server;
 	QString streamKey;
-	QString faceAuthUrl; // set with kFaceAuthRequired
+
+	bool needsVerification() const
+	{
+		return result.code == kFaceAuthRequired || result.code == kFaceAuthV2Required;
+	}
 };
+
+// Ephemeral, scoped to one refused start. Never persist or log the URL or polling token.
+struct FaceAuthChallenge {
+	int code = kBadResponse;
+	QString url;
+	QString pollToken; // only for the real-name registration flow
+};
+
+enum class FaceAuthState { Waiting, Verified, Expired, NetworkError, LoginExpired, Failed };
 
 struct DanmuHost {
 	QString host;
@@ -123,10 +138,14 @@ struct DanmuInfo {
 
 // A DNS hostname below bilibili.com, suitable for the danmaku WebSocket URL.
 bool isDanmuHost(const QString &host);
+bool isBilibiliQrUrl(const QString &text);
 
 // Thread-safe; every request blocks, so call it from worker threads.
 class BiliApi {
 public:
+	using Transport = std::function<HttpResponse(const HttpRequest &)>;
+	explicit BiliApi(Transport transport = httpPerform) : transport_(std::move(transport)) {}
+
 	void setCredentials(const Credentials &credentials);
 	Credentials credentials() const;
 
@@ -150,8 +169,8 @@ public:
 	ApiResult uploadCover(const QByteArray &image, const QByteArray &contentType);
 	StartLiveResult startLive(qint64 roomId, int areaId);
 	ApiResult stopLive(qint64 roomId, long timeoutSeconds = 15);
-	// data.is_identified turns true once the face verification is done.
-	ApiResult faceAuthStatus(qint64 roomId);
+	FaceAuthChallenge beginFaceAuth(const StartLiveResult &start) const;
+	FaceAuthState faceAuthStatus(qint64 roomId, const FaceAuthChallenge &challenge);
 
 	ApiResult sendDanmaku(qint64 roomId, const QString &text);
 	DanmuInfo fetchDanmuInfo(qint64 roomId);
@@ -171,6 +190,7 @@ private:
 	LivehimeVersion livehimeVersion(long timeoutSeconds = 15);
 	ApiResult wbiMixinKey(QString &key);
 
+	const Transport transport_;
 	mutable std::mutex mutex_;
 	Credentials credentials_;
 	QString wbiKey_;

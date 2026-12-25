@@ -66,12 +66,9 @@ namespace {
 using bili::ApiResult;
 using danmaku::LiveEvent;
 
-constexpr int kQrPollMs = 1500;
 constexpr int kFeedMaxLines = 1000;
 // The first row after a quiet spell is shown right away; rows in a burst are batched at most this often.
 constexpr int kFeedFlushMs = 100;
-// How long a danmaku sent from the dock waits for its copy from the server before that copy counts as new.
-constexpr qint64 kLocalEchoMs = 15000;
 constexpr QSize kCoverSize(112, 63);
 constexpr int kCoverMaxWidth = 1920; // keeps uploads small; Bilibili shows covers far below this
 constexpr int kAlreadyHasRoom = 1531193016;
@@ -317,11 +314,9 @@ BiliDock::BiliDock(QWidget *parent)
 	api_->setCredentials(settings_.credentials);
 	danmakuApi_->setCredentials(settings_.credentials);
 
-	qrTimer_.setInterval(kQrPollMs);
 	feedTimer_.setSingleShot(true);
 	feedTimer_.setInterval(kFeedFlushMs);
 	connect(&feedTimer_, &QTimer::timeout, this, &BiliDock::flushFeeds);
-	connect(&qrTimer_, &QTimer::timeout, this, &BiliDock::pollQr);
 	connect(danmaku_, &danmaku::DanmakuClient::liveEvent, this, &BiliDock::onLiveEvent);
 	connect(danmaku_, &danmaku::DanmakuClient::stateChanged, this, &BiliDock::onDanmakuState);
 
@@ -370,15 +365,25 @@ void BiliDock::onFrontendEvent(enum obs_frontend_event event, void *data)
 
 void BiliDock::onStreamingStopped()
 {
+	if (exiting_)
+		return;
 	if (stoppingStream_) {
 		stoppingStream_ = false;
 		if (restartStream_) {
 			restartStream_ = false;
-			obs_frontend_streaming_start();
+			updateControls();
+			if (live_ && settings_.autoStartStreaming)
+				obs_frontend_streaming_start();
 		}
 		return;
 	}
-	if (!live_ || !settings_.autoStopLive)
+	if (!settings_.autoStopLive)
+		return;
+	if (qrDialog_ && busy_) {
+		qrDialog_->reject();
+		return;
+	}
+	if (!live_ && !startPending_)
 		return;
 	if (busy_)
 		pendingStop_ = true;
@@ -388,6 +393,12 @@ void BiliDock::onStreamingStopped()
 
 void BiliDock::onExit()
 {
+	if (exiting_)
+		return;
+	exiting_ = true;
+	++session_;
+	closeQrDialog();
+	restartStream_ = false;
 	danmaku_->stop();
 	overlay_->hide();
 	persist(); // picks up hotkeys changed in OBS's settings
@@ -435,6 +446,7 @@ QWidget *BiliDock::buildLoginPage()
 	layout->addWidget(button);
 	loginStatus_ = new QLabel(page);
 	loginStatus_->setObjectName(QStringLiteral("bililiveMuted"));
+	loginStatus_->setTextFormat(Qt::PlainText);
 	loginStatus_->setWordWrap(true);
 	loginStatus_->setAlignment(Qt::AlignCenter);
 	loginStatus_->hide();
@@ -604,6 +616,10 @@ QWidget *BiliDock::buildMainPage()
 	sendButton_ = new QPushButton(T("Send.Button"), page);
 	connect(sendEdit_, &QLineEdit::returnPressed, this, &BiliDock::sendDanmaku);
 	connect(sendButton_, &QPushButton::clicked, this, &BiliDock::sendDanmaku);
+	sendPending_ = new QLabel(page);
+	sendPending_->setTextFormat(Qt::PlainText);
+	sendPending_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+	sendPending_->hide();
 	auto *sendRow = new QHBoxLayout();
 	sendRow->addWidget(sendEdit_, 1);
 	sendRow->addWidget(sendButton_);
@@ -615,6 +631,7 @@ QWidget *BiliDock::buildMainPage()
 	layout->addWidget(noRoomPanel_);
 	layout->addWidget(roomPanel_);
 	layout->addWidget(tabs, 1);
+	layout->addWidget(sendPending_);
 	layout->addLayout(sendRow);
 
 	setLive(false);
@@ -666,7 +683,8 @@ QToolButton *BiliDock::buildMenuButton()
 			copyToClipboard(QStringLiteral("https://live.bilibili.com/%1").arg(room_.roomId));
 	});
 	connect(menu->addAction(T("Menu.Refresh")), &QAction::triggered, this, &BiliDock::loadAccount);
-	connect(menu->addAction(T("Menu.Logout")), &QAction::triggered, this, &BiliDock::logout);
+	logoutAction_ = menu->addAction(T("Menu.Logout"));
+	connect(logoutAction_, &QAction::triggered, this, &BiliDock::logout);
 
 	button->setMenu(menu);
 	installMenuBarMenu(menu);
@@ -891,111 +909,6 @@ void BiliDock::onOverlayHotkey(void *data, obs_hotkey_id id, obs_hotkey_t *, boo
 
 /* Login */
 
-void BiliDock::beginLogin()
-{
-	const quint64 flow = ++qrFlow_;
-	const auto api = api_;
-	runner_.run([api]() { return api->generateLoginQr(); },
-		    [this, flow](const bili::QrCode &qr) {
-			    if (flow != qrFlow_)
-				    return;
-			    if (!qr.result.ok()) {
-				    appendError(qr.result);
-				    return;
-			    }
-			    qrKey_ = qr.key;
-			    openQrDialog(QrPurpose::Login, T("Login.Dialog.Title"), T("Login.Dialog.Hint"), qr.url);
-		    });
-}
-
-void BiliDock::openQrDialog(QrPurpose purpose, const QString &title, const QString &hint, const QString &content)
-{
-	closeQrDialog();
-	qrPurpose_ = purpose;
-	qrDialog_ = new QrDialog(title, hint, this);
-	qrDialog_->setContent(content);
-	connect(qrDialog_, &QObject::destroyed, this, [this]() {
-		// Closed by the user: abandon the flow.
-		if (qrPurpose_ == QrPurpose::FaceAuth)
-			setBusy(false, T("Face.Cancelled"));
-		qrPurpose_ = QrPurpose::None;
-		qrFlow_++;
-		qrTimer_.stop();
-	});
-	qrDialog_->show();
-	qrTimer_.start();
-}
-
-void BiliDock::closeQrDialog()
-{
-	qrPurpose_ = QrPurpose::None;
-	qrFlow_++;
-	qrTimer_.stop();
-	if (qrDialog_) {
-		// The dialog is deleted later; its destroyed() must not tear down the flow that replaces it.
-		disconnect(qrDialog_, &QObject::destroyed, this, nullptr);
-		qrDialog_->close();
-	}
-}
-
-void BiliDock::pollQr()
-{
-	if (qrPollInFlight_ || qrPurpose_ == QrPurpose::None)
-		return;
-	qrPollInFlight_ = true;
-	const auto api = api_;
-	const quint64 flow = qrFlow_;
-
-	if (qrPurpose_ == QrPurpose::Login) {
-		const QString key = qrKey_;
-		runner_.run([api, key]() { return api->pollLoginQr(key); },
-			    [this, flow](const bili::QrPoll &poll) {
-				    qrPollInFlight_ = false;
-				    if (flow != qrFlow_ || qrPurpose_ != QrPurpose::Login || !qrDialog_)
-					    return;
-				    switch (poll.state) {
-				    case bili::QrState::Waiting:
-					    break;
-				    case bili::QrState::Scanned:
-					    qrDialog_->setStatus(T("Login.Dialog.Scanned"));
-					    break;
-				    case bili::QrState::Expired:
-					    qrTimer_.stop();
-					    qrDialog_->setStatus(T("Login.Dialog.Expired"));
-					    break;
-				    case bili::QrState::Success:
-					    closeQrDialog();
-					    setAccount(poll.credentials);
-					    settings_.sessionUnreadable = false;
-					    persist();
-					    loginStatus_->hide();
-					    loadAccount();
-					    break;
-				    case bili::QrState::Failed:
-					    if (poll.result.code != bili::kNetworkError)
-						    qrTimer_.stop();
-					    qrDialog_->setStatus(poll.result.message);
-					    break;
-				    }
-			    });
-		return;
-	}
-
-	const qint64 roomId = room_.roomId;
-	runForAccount([api, roomId]() { return api->faceAuthStatus(roomId); },
-		      [this, flow](const ApiResult &result) {
-			      qrPollInFlight_ = false;
-			      if (flow != qrFlow_ || qrPurpose_ != QrPurpose::FaceAuth)
-				      return;
-			      if (result.object().value(QLatin1String("is_identified")).toBool()) {
-				      closeQrDialog();
-				      appendSystem(T("Face.Done"), kColorSystem);
-				      busy_ = false;
-				      startLive();
-			      }
-		      });
-}
-
 void BiliDock::logout()
 {
 	closeQrDialog();
@@ -1005,14 +918,34 @@ void BiliDock::logout()
 
 	session_++; // results of requests made for this account are dropped from now on
 	resetPending();
-	danmaku_->stop();
 	setAccount({});
 	settings_.sessionUnreadable = false; // erases the stored session too, even one this system can't read
 	persist();
 	user_ = {};
+	accountLabel_->clear();
+	areas_.clear();
+	clearRoom();
+	setBusy(false);
+	pages_->setCurrentIndex(0);
+	showLoginStatus({});
+}
+
+void BiliDock::clearRoom()
+{
+	danmaku_->stop();
 	room_ = {};
-	setBusy(false, QString());
 	setLive(false);
+	feedTimer_.stop();
+	feedClock_.invalidate();
+	titleEdit_->clear();
+	newsEdit_->clear();
+	parentArea_->clear();
+	childArea_->clear();
+	sendEdit_->clear();
+	sendEdit_->setEnabled(false);
+	sendButton_->setEnabled(false);
+	roomPanel_->hide();
+	noRoomPanel_->hide();
 	resetStats();
 	pendingAll_.clear();
 	pendingGifts_.clear();
@@ -1024,8 +957,6 @@ void BiliDock::logout()
 	roomIdRow_->hide();
 	coverButton_->hide();
 	overlay_->clearLines();
-	pages_->setCurrentIndex(0);
-	loginStatus_->hide();
 }
 
 void BiliDock::setAccount(const bili::Credentials &credentials)
@@ -1038,9 +969,12 @@ void BiliDock::setAccount(const bili::Credentials &credentials)
 
 void BiliDock::resetPending()
 {
-	qrPollInFlight_ = false;        // a dropped face-auth poll would otherwise block polling for good
-	coverButton_->setEnabled(true); // likewise for a dropped cover upload
-	sendButton_->setEnabled(true);  // and a dropped danmaku send
+	setPendingSend({});
+	echoExpiry_.stop();
+	localEchoes_.clear();
+	restartStream_ = false;
+	coverButton_->setEnabled(true);
+	sendButton_->setEnabled(room_.roomId != 0);
 	pendingStop_ = false;
 	startPending_ = false;
 }
@@ -1048,7 +982,7 @@ void BiliDock::resetPending()
 void BiliDock::loadAccount()
 {
 	// Refresh while going live, ending or face-verifying would clobber that operation's state.
-	if (!settings_.credentials.loggedIn() || busy_)
+	if (!settings_.credentials.loggedIn() || busy_ || restartStream_ || exiting_)
 		return;
 
 	struct AccountLoad {
@@ -1079,7 +1013,7 @@ void BiliDock::loadAccount()
 			if (load.user.result.code == bili::kNotLoggedIn ||
 			    (load.user.result.ok() && !load.user.loggedIn)) {
 				logout();
-				appendSystem(T("Login.Expired"), kColorError);
+				showLoginStatus(T("Login.Expired"));
 				return;
 			}
 			if (!load.user.result.ok()) {
@@ -1097,7 +1031,7 @@ void BiliDock::loadAccount()
 				return;
 			}
 			if (room_.roomId != load.room.roomId)
-				resetStats();
+				clearRoom();
 			room_ = load.room;
 			if (load.areas.result.ok())
 				areas_ = load.areas.groups;
@@ -1122,7 +1056,6 @@ void BiliDock::loadAccount()
 			populateAreas();
 			// get_info lags behind a broadcast this dock just started; don't drop a live state OBS is streaming.
 			setLive(room_.liveStatus == 1 || (live_ && obs_frontend_streaming_active()));
-			setBusy(false, QString());
 			danmaku_->start(room_.roomId);
 		});
 }
@@ -1178,7 +1111,7 @@ void BiliDock::populateChildAreas(int selectAreaId)
 
 void BiliDock::startLive()
 {
-	if (busy_ || room_.roomId == 0)
+	if (busy_ || exiting_ || live_ || room_.roomId == 0)
 		return;
 	const int areaId = childArea_->currentData().toInt();
 	if (areaId <= 0) {
@@ -1187,14 +1120,18 @@ void BiliDock::startLive()
 	}
 	settings_.areaId = areaId;
 	persist();
+	submitStart(areaId, false);
+}
 
+void BiliDock::submitStart(int areaId, bool verified)
+{
 	struct StartLoad {
 		ApiResult title;
 		bili::StartLiveResult start;
 	};
 
 	const QString title = titleEdit_->text().trimmed();
-	const bool titleChanged = !title.isEmpty() && title != room_.title;
+	const bool titleChanged = !verified && !title.isEmpty() && title != room_.title;
 	const qint64 roomId = room_.roomId;
 	const auto api = api_;
 	setBusy(true, T("Live.Starting"));
@@ -1208,7 +1145,7 @@ void BiliDock::startLive()
 			load.start = api->startLive(roomId, areaId);
 			return load;
 		},
-		[this, title, titleChanged](const StartLoad &load) {
+		[this, title, titleChanged, areaId, verified](const StartLoad &load) {
 			startPending_ = false;
 			if (titleChanged) {
 				if (load.title.ok())
@@ -1218,14 +1155,13 @@ void BiliDock::startLive()
 			}
 
 			const bili::StartLiveResult &start = load.start;
-			if (start.result.code == bili::kFaceAuthRequired && !start.faceAuthUrl.isEmpty()) {
-				setBusy(true, T("Face.Waiting"));
-				openQrDialog(QrPurpose::FaceAuth, T("Face.Title"), T("Face.Hint"), start.faceAuthUrl);
-				return;
-			}
-			if (start.result.code == bili::kFaceAuthV2Required) {
-				setBusy(false, QString());
-				appendSystem(T("Live.FaceAuthV2"), kColorError);
+			if (start.needsVerification()) {
+				if (pendingStop_ || live_)
+					setBusy(false);
+				else if (verified)
+					setBusy(false, T("Face.Repeated"));
+				else
+					beginFaceAuth(start, areaId);
 				return;
 			}
 			if (!start.result.ok()) {
@@ -1234,16 +1170,26 @@ void BiliDock::startLive()
 				return;
 			}
 
-			applyStreamTarget(start.server, start.streamKey);
 			setLive(true);
+			if (pendingStop_ && settings_.autoStopLive) {
+				setBusy(false);
+				return;
+			}
+			if (!applyStreamTarget(start.server, start.streamKey)) {
+				setBusy(false, T("Live.TargetFailed"));
+				return;
+			}
 			setBusy(false, T("Live.Started"));
 			appendSystem(T("Live.Started"), kColorSystem);
+			if (!settings_.autoStartStreaming)
+				return;
 			if (obs_frontend_streaming_active()) {
 				// The running stream still goes to the previous address; restart it on the new one.
 				stoppingStream_ = true;
 				restartStream_ = true;
+				updateControls();
 				obs_frontend_streaming_stop();
-			} else if (settings_.autoStartStreaming) {
+			} else {
 				obs_frontend_streaming_start();
 			}
 		});
@@ -1251,7 +1197,7 @@ void BiliDock::startLive()
 
 void BiliDock::stopLive()
 {
-	if (busy_ || room_.roomId == 0)
+	if (busy_ || exiting_ || room_.roomId == 0)
 		return;
 	setBusy(true, T("Live.Stopping"));
 	restartStream_ = false;
@@ -1277,6 +1223,7 @@ void BiliDock::stopLive()
 
 void BiliDock::loadCover(const QString &url)
 {
+	const quint64 revision = ++coverRevision_;
 	coverButton_->setIcon(QIcon());
 	coverButton_->setText(T("Cover.Upload"));
 	if (url.isEmpty())
@@ -1285,7 +1232,9 @@ void BiliDock::loadCover(const QString &url)
 	// hdslb resizes on the fly; a small copy is plenty for the thumbnail.
 	const QString small = url + QStringLiteral("@320w.jpg");
 	runForAccount([api, small]() { return api->downloadImage(small); },
-		      [this](const QByteArray &data) {
+		      [this, revision](const QByteArray &data) {
+			      if (revision != coverRevision_)
+				      return;
 			      const QImage image = QImage::fromData(data);
 			      if (!image.isNull())
 				      setCoverImage(image);
@@ -1327,6 +1276,7 @@ void BiliDock::chooseCover()
 				      appendError(result);
 				      return;
 			      }
+			      ++coverRevision_; // an old thumbnail may still be downloading
 			      setCoverImage(image);
 			      appendSystem(T("Cover.Uploaded"), kColorSystem);
 		      });
@@ -1370,6 +1320,14 @@ void BiliDock::saveNews()
 		      });
 }
 
+void BiliDock::setPendingSend(const QString &text)
+{
+	const QString status = text.isEmpty() ? QString() : T("Send.Pending").arg(text);
+	sendPending_->setText(status);
+	sendPending_->setVisible(!text.isEmpty());
+	overlay_->setPendingSend(status);
+}
+
 void BiliDock::sendDanmaku()
 {
 	const QString text = sendEdit_->text().trimmed();
@@ -1379,37 +1337,43 @@ void BiliDock::sendDanmaku()
 	const qint64 roomId = room_.roomId;
 	const auto api = api_;
 
-	// Show it right away, as a chat box does, instead of after the request and the server's round trip; the copy
-	// the server pushes back a moment later is skipped.
-	LiveEvent self;
-	self.kind = LiveEvent::Kind::Danmaku;
-	self.uid = user_.uid;
-	self.user = user_.name;
-	self.text = text;
-	if (!echoClock_.isValid())
+	if (!echoClock_.isValid()) {
 		echoClock_.start();
-	if (self.uid != 0)
-		localEchoes_.append({text, echoClock_.elapsed()});
-	appendLine(identityBadges(self, user_.uid) + span("#fb7299", self.user) +
-			   span(kColorUser, QStringLiteral("：")) + text.toHtmlEscaped(),
-		   FeedKind::Plain, chatMessage(self, user_.uid, text));
+		echoExpiry_.setSingleShot(true);
+		connect(&echoExpiry_, &QTimer::timeout, this, [this]() {
+			if (const int delay = localEchoes_.prune(echoClock_.elapsed()))
+				echoExpiry_.start(delay);
+		});
+	}
+	localEchoes_.begin(text, session_);
+	setPendingSend(text);
 	sendEdit_->clear();
 
 	runForAccount([api, roomId, text]() { return api->sendDanmaku(roomId, text); },
 		      [this, text](const ApiResult &result) {
+			      const bool received = localEchoes_.received();
+			      const qint64 now = echoClock_.elapsed();
+			      const int delay = localEchoes_.finish(result.ok() && user_.uid != 0, now);
+			      if (delay > 0)
+				      echoExpiry_.start(delay);
+			      setPendingSend({});
 			      sendButton_->setEnabled(true);
-			      if (result.ok())
+			      if (received)
 				      return;
-			      // Not sent: nothing will echo it back, and the text is handed back for another try.
-			      for (qsizetype i = localEchoes_.size() - 1; i >= 0; --i) {
-				      if (localEchoes_[i].text == text) {
-					      localEchoes_.removeAt(i);
-					      break;
-				      }
+			      if (!result.ok()) {
+				      if (sendEdit_->text().isEmpty())
+					      sendEdit_->setText(text);
+				      appendError(result);
+				      return;
 			      }
-			      if (sendEdit_->text().isEmpty())
-				      sendEdit_->setText(text);
-			      appendError(result);
+			      LiveEvent self;
+			      self.kind = LiveEvent::Kind::Danmaku;
+			      self.uid = user_.uid;
+			      self.user = user_.name;
+			      self.text = text;
+			      appendLine(identityBadges(self, user_.uid) + span("#fb7299", self.user) +
+						 span(kColorUser, QStringLiteral("：")) + text.toHtmlEscaped(),
+					 FeedKind::Plain, chatMessage(self, user_.uid, text));
 		      });
 }
 
@@ -1424,26 +1388,33 @@ void BiliDock::setLive(bool live)
 	liveState_->setText(T(live ? "Live.StateLive" : "Live.StateOffline"));
 	liveState_->setProperty("live", live);
 	repolish(liveState_);
-	parentArea_->setEnabled(!live);
-	childArea_->setEnabled(!live);
-	liveButton_->setEnabled(!busy_ && room_.roomId != 0);
 	liveAction_->setText(liveButton_->text());
+	updateControls();
+}
+
+void BiliDock::updateControls()
+{
+	parentArea_->setEnabled(!live_ && !busy_);
+	childArea_->setEnabled(!live_ && !busy_);
+	titleEdit_->setEnabled(!busy_);
+	liveButton_->setEnabled(!busy_ && room_.roomId != 0);
 	liveAction_->setEnabled(liveButton_->isEnabled());
+	logoutAction_->setEnabled(settings_.credentials.loggedIn() && !busy_ && !restartStream_);
 }
 
 void BiliDock::setBusy(bool busy, const QString &status)
 {
 	busy_ = busy;
-	liveButton_->setEnabled(!busy && room_.roomId != 0);
-	liveAction_->setEnabled(liveButton_->isEnabled());
+	updateControls();
 	status_->setText(status);
 	status_->setVisible(!status.isEmpty());
 	if (busy || !pendingStop_)
 		return;
 	// OBS stopped streaming during the operation that just ended. Queued: the caller still finishes it first.
 	pendingStop_ = false;
-	QTimer::singleShot(0, this, [this]() {
-		if (live_ && settings_.autoStopLive && !obs_frontend_streaming_active())
+	QTimer::singleShot(0, this, [this, session = session_]() {
+		if (session == session_ && !exiting_ && live_ && settings_.autoStopLive &&
+		    !obs_frontend_streaming_active())
 			stopLive();
 	});
 }
@@ -1472,7 +1443,7 @@ void BiliDock::onLiveEvent(const LiveEvent &event)
 		const bool anchor = user_.uid != 0 && event.uid == user_.uid;
 		const char *nameColor = anchor ? "#fb7299" : event.guardLevel ? "#7ec8ff" : kColorUser;
 		if (anchor && takeLocalEcho(event))
-			break; // already shown when it was sent
+			break; // HTTP already confirmed this row
 		appendLine(medal + identityBadges(event, user_.uid) + span(nameColor, event.user) +
 				   span(kColorUser, QStringLiteral("：")) + event.text.toHtmlEscaped(),
 			   FeedKind::Plain, chatMessage(event, user_.uid, event.text));
@@ -1566,6 +1537,10 @@ void BiliDock::onLiveEvent(const LiveEvent &event)
 
 void BiliDock::onDanmakuState(danmaku::DanmakuClient::State state, const QString &detail)
 {
+	const bool connected = state == danmaku::DanmakuClient::State::Connected;
+	localEchoes_.setConnected(connected);
+	if (!connected)
+		echoExpiry_.stop();
 	switch (state) {
 	case danmaku::DanmakuClient::State::Idle:
 		danmakuState_->clear();
@@ -1584,15 +1559,12 @@ void BiliDock::onDanmakuState(danmaku::DanmakuClient::State state, const QString
 
 bool BiliDock::takeLocalEcho(const LiveEvent &event)
 {
-	const qint64 now = echoClock_.isValid() ? echoClock_.elapsed() : 0;
-	localEchoes_.removeIf([now](const LocalEcho &echo) { return now - echo.sentMs > kLocalEchoMs; });
-	const QString text = event.text.trimmed();
-	for (qsizetype i = 0; i < localEchoes_.size(); ++i) {
-		if (localEchoes_[i].text == text) {
-			localEchoes_.removeAt(i);
-			return true;
-		}
-	}
+	if (!echoClock_.isValid())
+		return false;
+	if (localEchoes_.take(event.text.trimmed(), session_, echoClock_.elapsed()))
+		return true;
+	if (localEchoes_.received())
+		setPendingSend({});
 	return false;
 }
 

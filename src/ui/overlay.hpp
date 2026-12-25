@@ -51,6 +51,7 @@ public:
 	void clearLines();
 	void setHeader(const QString &text);
 	void setHint(const QString &text);
+	void setPendingSend(const QString &text);
 
 	void setLocked(bool locked);
 	// Keeps the window out of display/window capture (Windows 10 2004+); false when the system refused.
@@ -95,6 +96,7 @@ private:
 	std::deque<Line> lines_;
 	Line header_;
 	Line hint_;
+	Line pendingSend_;
 	QImage text_;         // header, hint and lines with their outline, at device pixel ratio
 	QImage textLayer_;    // render() scratch: the text alone
 	QImage outlineLayer_; // render() scratch: the text's shape in the outline colour

@@ -18,6 +18,8 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 
 #include "ui/overlay.hpp"
 
+#include "ui/capture-affinity.hpp"
+
 #include <QAbstractTextDocumentLayout>
 #include <QGuiApplication>
 #include <QMouseEvent>
@@ -28,15 +30,6 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 #include <QWindow>
 
 #include <vector>
-
-#ifdef _WIN32
-#define WIN32_LEAN_AND_MEAN
-#define NOMINMAX
-#include <windows.h>
-#ifndef WDA_EXCLUDEFROMCAPTURE
-#define WDA_EXCLUDEFROMCAPTURE 0x00000011
-#endif
-#endif
 
 namespace bililive {
 
@@ -127,6 +120,12 @@ void DanmakuOverlay::setHeader(const QString &text)
 void DanmakuOverlay::setHint(const QString &text)
 {
 	hint_ = {muted(text), nullptr};
+	scheduleRender();
+}
+
+void DanmakuOverlay::setPendingSend(const QString &text)
+{
+	pendingSend_ = {muted(text), nullptr};
 	scheduleRender();
 }
 
@@ -238,14 +237,7 @@ void DanmakuOverlay::applyWindowFlags()
 
 bool DanmakuOverlay::applyCaptureAffinity()
 {
-#ifdef _WIN32
-	if (!testAttribute(Qt::WA_WState_Created))
-		return true; // applied in showEvent
-	const auto hwnd = reinterpret_cast<HWND>(winId());
-	return SetWindowDisplayAffinity(hwnd, hiddenFromCapture_ ? WDA_EXCLUDEFROMCAPTURE : WDA_NONE) != 0;
-#else
-	return !hiddenFromCapture_;
-#endif
+	return setCaptureExclusion(*this, hiddenFromCapture_);
 }
 
 void DanmakuOverlay::scheduleRender()
@@ -293,14 +285,14 @@ void DanmakuOverlay::render()
 	const qreal height = this->height() - 2 * kMargin;
 	std::vector<QTextDocument *> top;
 	qreal used = 0;
-	for (Line *fixed : {&header_, &hint_}) {
+	for (Line *fixed : {&header_, &hint_, &pendingSend_}) {
 		if (fixed->html.isEmpty() || (fixed == &hint_ && locked_))
 			continue;
 		top.push_back(layOut(*fixed, width));
 		used += top.back()->size().height() + kSpacing;
 	}
 
-	// Keep the newest lines that fit; older ones scroll off the top for good.
+	// Select the newest lines that fit without dropping history when the layout changes.
 	size_t first = lines_.size();
 	while (first > 0) {
 		const qreal lineHeight =
@@ -310,7 +302,6 @@ void DanmakuOverlay::render()
 		used += lineHeight;
 		first--;
 	}
-	lines_.erase(lines_.begin(), lines_.begin() + static_cast<std::ptrdiff_t>(first));
 
 	// The buffers are reused while the size and pixel ratio stay the same; render() runs up to every kRepaintMs.
 	const qreal ratio = devicePixelRatioF();
@@ -328,7 +319,7 @@ void DanmakuOverlay::render()
 		qreal opacity;
 	};
 	std::vector<Band> bands;
-	bands.reserve(lines_.size());
+	bands.reserve(lines_.size() - first);
 
 	prepare(textLayer_);
 	{
@@ -343,7 +334,8 @@ void DanmakuOverlay::render()
 			painter.restore();
 			y += document->size().height() + kSpacing;
 		}
-		for (Line &line : lines_) {
+		for (size_t i = first; i < lines_.size(); ++i) {
+			const Line &line = lines_[i];
 			const qint64 fading = fadeMs_ > 0 ? now - line.arrivedMs - fadeMs_ : 0;
 			const qreal opacity = fading > 0 ? qMax<qreal>(0, 1.0 - qreal(fading) / kFadeOutMs) : 1.0;
 			QTextDocument *document = line.document.get();
@@ -387,9 +379,9 @@ void DanmakuOverlay::render()
 	}
 	update();
 
-	// Sleep until the oldest line starts fading, then step the fade at the normal repaint rate.
-	if (fadeMs_ > 0 && !lines_.empty()) {
-		const qint64 untilFade = lines_.front().arrivedMs + fadeMs_ - now;
+	// Only visible lines need fade updates.
+	if (fadeMs_ > 0 && first < lines_.size()) {
+		const qint64 untilFade = lines_[first].arrivedMs + fadeMs_ - now;
 		fadeTimer_.start(static_cast<int>(qMax<qint64>(untilFade, kFadeStepMs)));
 	}
 }
