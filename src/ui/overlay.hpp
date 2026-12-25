@@ -26,6 +26,7 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 
 #include <deque>
 #include <memory>
+#include <vector>
 
 class QSizeGrip;
 class QTextDocument;
@@ -47,7 +48,8 @@ public:
 	explicit DanmakuOverlay(QWidget *parent = nullptr);
 	~DanmakuOverlay() override;
 
-	void appendLine(const QString &html);
+	// Pass steady_clock nanoseconds for live messages only. History uses zero.
+	void appendLine(const QString &html, qint64 receivedNs = 0);
 	void clearLines();
 	void setHeader(const QString &text);
 	void setHint(const QString &text);
@@ -65,6 +67,8 @@ public:
 signals:
 	// Moved or resized by the user.
 	void geometryEdited();
+	void frameRendered(qint64 renderNs, qint64 receivedNs, int repaintedPermille);
+	void framePainted(qint64 durationNs, qint64 receivedNs);
 
 protected:
 	void paintEvent(QPaintEvent *event) override;
@@ -72,12 +76,25 @@ protected:
 	void moveEvent(QMoveEvent *event) override;
 	void resizeEvent(QResizeEvent *event) override;
 	void showEvent(QShowEvent *event) override;
+	void hideEvent(QHideEvent *event) override;
 
 private:
 	struct Line {
 		QString html;
 		std::unique_ptr<QTextDocument> document; // laid out on first draw
 		qint64 arrivedMs = 0;                    // on clock_
+		qint64 receivedNs = 0;
+		QImage bitmap = {};
+	};
+
+	// Shared images keep the last committed frame paintable during a coalesced edit.
+	struct Row {
+		QImage bitmap;
+		QPointF origin;
+		QRectF band;
+		qreal opacity;
+		qint64 receivedNs;
+		QRect bounds() const;
 	};
 
 	void applyWindowFlags();
@@ -85,6 +102,7 @@ private:
 	void scheduleRender();
 	void render();
 	QTextDocument *layOut(Line &line, qreal width);
+	void rasterize(Line &line, QSizeF extent, qreal ratio);
 
 	QSizeGrip *grip_;
 	QTimer repaintTimer_;
@@ -97,9 +115,11 @@ private:
 	Line header_;
 	Line hint_;
 	Line pendingSend_;
-	QImage text_;         // header, hint and lines with their outline, at device pixel ratio
-	QImage textLayer_;    // render() scratch: the text alone
-	QImage outlineLayer_; // render() scratch: the text's shape in the outline colour
+	std::vector<Row> frame_;
+	QSize frameSize_;
+	qreal frameRatio_ = 0;
+	int frameOpacity_ = 0;
+	bool frameLocked_ = false;
 	bool locked_ = false;
 	bool hiddenFromCapture_ = false;
 	int opacity_ = 40;

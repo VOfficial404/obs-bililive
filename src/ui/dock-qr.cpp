@@ -73,11 +73,11 @@ QrDialog *BiliDock::openQrDialog(QrPurpose purpose)
 		if (login) {
 			showLoginStatus(failureText(result, true));
 		} else if (result == QrDialog::LoginExpired) {
-			setBusy(false);
+			finishOperation();
 			logout();
 			showLoginStatus(T("Login.Expired"));
 		} else {
-			setBusy(false, failureText(result, false));
+			finishOperation(failureText(result, false));
 		}
 	});
 	dialog->setStatus(T("Qr.Preparing"));
@@ -95,7 +95,7 @@ void BiliDock::closeQrDialog()
 
 void BiliDock::beginLogin()
 {
-	if (exiting_ || busy_ || settings_.credentials.loggedIn())
+	if (broadcast_.busy() || settings_.credentials.loggedIn())
 		return;
 	if (qrDialog_) {
 		qrDialog_->raise();
@@ -163,7 +163,7 @@ void BiliDock::beginFaceAuth(const bili::StartLiveResult &start, int areaId)
 	const auto api = api_;
 	const qint64 roomId = room_.roomId;
 	const QPointer<QrDialog> dialog = openQrDialog(QrPurpose::FaceAuth);
-	setBusy(true, T("Face.Waiting"));
+	showStatus(T("Face.Waiting"));
 	runForAccount([api, start]() { return api->beginFaceAuth(start); },
 		      [this, dialog, roomId, areaId](const bili::FaceAuthChallenge &challenge) {
 			      if (!dialog || !dialog->active())
@@ -197,7 +197,8 @@ void BiliDock::pollFaceAuth(const bili::FaceAuthChallenge &challenge, qint64 roo
 				      dialog->pollAgain(T("Face.Waiting"));
 				      break;
 			      case bili::FaceAuthState::Verified:
-				      if (live_ || exiting_ || roomId != room_.roomId) {
+				      if (broadcast_.live() || broadcast_.phase() != BroadcastState::Phase::Verifying ||
+					  roomId != room_.roomId) {
 					      dialog->reject();
 					      return;
 				      }

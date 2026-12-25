@@ -168,7 +168,7 @@ public:
 	// Uploads a JPEG/PNG as the room cover; Bilibili reviews it before viewers see it.
 	ApiResult uploadCover(const QByteArray &image, const QByteArray &contentType);
 	StartLiveResult startLive(qint64 roomId, int areaId);
-	ApiResult stopLive(qint64 roomId, long timeoutSeconds = 15);
+	ApiResult stopLive(qint64 roomId);
 	FaceAuthChallenge beginFaceAuth(const StartLiveResult &start) const;
 	FaceAuthState faceAuthStatus(qint64 roomId, const FaceAuthChallenge &challenge);
 

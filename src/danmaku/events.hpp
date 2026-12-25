@@ -18,6 +18,8 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 
 #pragma once
 
+#include "danmaku/stats.hpp"
+
 #include <QByteArray>
 #include <QString>
 
@@ -57,6 +59,8 @@ struct LiveEvent {
 	int guardLevel = 0;     // 0 none, 1 总督, 2 提督, 3 舰长
 	qint64 count = 0;
 	double amountYuan = 0;
+	Receipt receipt;
+	qint64 serverMs = 0; // optional millisecond timestamp in DANMU_MSG
 };
 
 // Parses the JSON body of one operation-5 message; nullopt for commands the dock ignores.

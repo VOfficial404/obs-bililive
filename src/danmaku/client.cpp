@@ -131,7 +131,7 @@ void DanmakuClient::onConnected()
 	socket_.sendBinary(encodePacket(kOpAuth, QJsonDocument(auth).toJson(QJsonDocument::Compact)));
 }
 
-void DanmakuClient::onReceived(const QList<QByteArray> &batch)
+void DanmakuClient::onReceived(const QList<QByteArray> &batch, Receipt receipt)
 {
 	const quint64 generation = generation_;
 	std::vector<Packet> packets;
@@ -147,7 +147,7 @@ void DanmakuClient::onReceived(const QList<QByteArray> &batch)
 		for (const Packet &packet : packets) {
 			if (generation != generation_)
 				return;
-			handlePacket(packet);
+			handlePacket(packet, receipt);
 		}
 	}
 }
@@ -182,10 +182,10 @@ void DanmakuClient::setState(State state, const QString &detail)
 	emit stateChanged(state, detail);
 }
 
-void DanmakuClient::handlePacket(const Packet &packet)
+void DanmakuClient::handlePacket(const Packet &packet, Receipt receipt)
 {
 	if (packet.operation != kOpMessage || packet.version != kVersionZlib) {
-		dispatchPacket(packet);
+		dispatchPacket(packet, receipt);
 		return;
 	}
 	if (state_ != State::Connected)
@@ -199,11 +199,11 @@ void DanmakuClient::handlePacket(const Packet &packet)
 	for (const Packet &message : expanded) {
 		if (generation != generation_)
 			return;
-		dispatchPacket(message);
+		dispatchPacket(message, receipt);
 	}
 }
 
-void DanmakuClient::dispatchPacket(const Packet &packet)
+void DanmakuClient::dispatchPacket(const Packet &packet, Receipt receipt)
 {
 	if (packet.version != kVersionJson && packet.version != kVersionInt)
 		return;
@@ -232,7 +232,8 @@ void DanmakuClient::dispatchPacket(const Packet &packet)
 	if (packet.operation == kOpHeartbeatReply && packet.version == kVersionInt && packet.body.size() == 4) {
 		stallTimer_.start(kStallMs);
 	} else if (packet.operation == kOpMessage) {
-		if (const auto event = parseCommand(packet.body)) {
+		if (auto event = parseCommand(packet.body)) {
+			event->receipt = receipt;
 			stallTimer_.start(kStallMs);
 			emit liveEvent(*event);
 		}

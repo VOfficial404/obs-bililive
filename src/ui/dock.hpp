@@ -19,6 +19,7 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 #pragma once
 
 #include "async.hpp"
+#include "broadcast.hpp"
 #include "bili/api.hpp"
 #include "danmaku/client.hpp"
 #include "danmaku/local-echo.hpp"
@@ -35,6 +36,7 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 #include <memory>
 
 class QComboBox;
+class QDialog;
 class QImage;
 class QLabel;
 class QLineEdit;
@@ -53,7 +55,7 @@ class BiliDock : public QWidget {
 	Q_OBJECT
 
 public:
-	explicit BiliDock(QWidget *parent = nullptr);
+	explicit BiliDock(BroadcastQueue &broadcasts, QWidget *parent = nullptr);
 	~BiliDock() override;
 
 private:
@@ -109,7 +111,8 @@ private:
 
 	void updateControls();
 	void setLive(bool live);
-	void setBusy(bool busy, const QString &status = {});
+	void showStatus(const QString &status);
+	void finishOperation(const QString &status = {});
 	void persist();
 	void copyToClipboard(const QString &text);
 	void installMenuBarMenu(QMenu *menu);
@@ -122,7 +125,8 @@ private:
 	// Chats to both other tabs.
 	// overlayHtml is the overlay's game-chat-style version of the row; empty shows the row itself.
 	enum class FeedKind { Plain, Gift, SuperChat };
-	void appendLine(const QString &html, FeedKind kind = FeedKind::Plain, const QString &overlayHtml = QString());
+	void appendLine(const QString &html, FeedKind kind = FeedKind::Plain, const QString &overlayHtml = QString(),
+			qint64 receivedNs = 0);
 	// True (and forgotten) when this danmaku is the server's copy of one already shown when it was sent.
 	bool takeLocalEcho(const danmaku::LiveEvent &event);
 	void flushFeeds();
@@ -130,6 +134,10 @@ private:
 	void appendError(const bili::ApiResult &result);
 	void updateStats();
 	void resetStats();
+	void showChatStats();
+	danmaku::ChatStats chatStats_;
+	QPointer<QDialog> statsDialog_;
+	QList<qint64> pendingReceipts_;
 
 	// runner_.run for requests made on behalf of the logged-in account: the result is dropped when the
 	// account was logged out or reloaded in the meantime, so it can't act on the next session.
@@ -142,6 +150,15 @@ private:
 		});
 	}
 
+	template<typename Work, typename Done> void runBroadcast(Work work, Done done)
+	{
+		broadcasts_.run(this, std::move(work),
+				[this, session = session_, done = std::move(done)](const auto &result) {
+					if (session == session_ && !broadcast_.exiting())
+						done(result);
+				});
+	}
+
 	std::shared_ptr<bili::BiliApi> api_;
 	std::shared_ptr<bili::BiliApi> danmakuApi_; // fixed for danmaku_'s lifetime; its credentials follow api_
 	PluginSettings settings_;
@@ -150,12 +167,8 @@ private:
 	bili::UserInfo user_;
 	bili::RoomInfo room_;
 	QVector<bili::AreaGroup> areas_;
-	bool live_ = false;
-	bool busy_ = false;
-	bool stoppingStream_ = false; // our own stop; don't treat the STREAMING_STOPPED as a request
-	bool restartStream_ = false;  // start the stream again once our stop lands (new stream address)
-	bool pendingStop_ = false;    // OBS stopped streaming while busy_; end the broadcast once idle
-	bool startPending_ = false;   // startLive request in flight; the server may go live any moment
+	BroadcastState broadcast_;
+	BroadcastQueue &broadcasts_;
 	qint64 watched_ = -1;
 	qint64 online_ = -1;
 	qint64 likes_ = -1;
@@ -163,7 +176,7 @@ private:
 
 	QPointer<QrDialog> qrDialog_;
 	quint64 coverRevision_ = 0;
-	bool exiting_ = false;
+	QVector<qint64> uploadingCoverRooms_; // submitted requests survive an account refresh
 
 	// Feed rows waiting for the next flush; the text views relayout once per batch instead of once per row.
 	QStringList pendingAll_;

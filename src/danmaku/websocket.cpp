@@ -23,6 +23,7 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 
 #include <QByteArrayView>
 #include <QCryptographicHash>
+#include <QDateTime>
 #include <QDeadlineTimer>
 #include <QList>
 #include <QRandomGenerator>
@@ -545,13 +546,14 @@ void WssConnection::run(std::shared_ptr<Worker> worker, QString host, quint16 po
 					worker->incoming.swap(batch);
 					worker->batchPending = true;
 				}
-				post(generation, [this, worker]() {
+				const Receipt receipt{steadyNs(), QDateTime::currentMSecsSinceEpoch()};
+				post(generation, [this, worker, receipt]() {
 					QList<QByteArray> payloads;
 					{
 						std::lock_guard lock(worker->mutex);
 						payloads.swap(worker->incoming);
 					}
-					emit received(payloads);
+					emit received(payloads, receipt);
 					{
 						std::lock_guard lock(worker->mutex);
 						worker->batchPending = false;

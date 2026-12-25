@@ -18,6 +18,8 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 
 #pragma once
 
+#include "danmaku/stats.hpp"
+
 #include <QByteArray>
 #include <QList>
 #include <QObject>
@@ -85,7 +87,7 @@ public:
 
 signals:
 	void opened();
-	void received(const QList<QByteArray> &batch);
+	void received(const QList<QByteArray> &batch, bililive::danmaku::Receipt receipt);
 	void closed(const QString &reason);
 
 private:

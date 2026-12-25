@@ -19,6 +19,7 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 #include "ui/dock.hpp"
 
 #include "stream-control.hpp"
+#include "ui/cover-image.hpp"
 #include "ui/overlay.hpp"
 #include "ui/qr-dialog.hpp"
 #include "update.hpp"
@@ -27,7 +28,6 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 #include <plugin-support.h>
 
 #include <QActionGroup>
-#include <QBuffer>
 #include <QClipboard>
 #include <QComboBox>
 #include <QDateTime>
@@ -72,7 +72,6 @@ constexpr int kFeedFlushMs = 100;
 constexpr QSize kCoverSize(112, 63);
 constexpr int kCoverMaxWidth = 1920; // keeps uploads small; Bilibili shows covers far below this
 constexpr int kAlreadyHasRoom = 1531193016;
-constexpr long kExitStopTimeoutSeconds = 5;
 constexpr int kOverlayGeometrySaveMs = 500;
 constexpr int kOverlayOpacities[] = {0, 25, 40, 60, 80};
 constexpr int kOverlayFontSizes[] = {14, 16, 20, 24};
@@ -304,12 +303,13 @@ QLabel *addStatTile(QHBoxLayout *row, QWidget *parent, const QString &caption)
 
 } // namespace
 
-BiliDock::BiliDock(QWidget *parent)
+BiliDock::BiliDock(BroadcastQueue &broadcasts, QWidget *parent)
 	: QWidget(parent),
 	  api_(std::make_shared<bili::BiliApi>()),
 	  danmakuApi_(std::make_shared<bili::BiliApi>()),
 	  settings_(loadSettings()),
-	  danmaku_(new danmaku::DanmakuClient(danmakuApi_, this))
+	  danmaku_(new danmaku::DanmakuClient(danmakuApi_, this)),
+	  broadcasts_(broadcasts)
 {
 	api_->setCredentials(settings_.credentials);
 	danmakuApi_->setCredentials(settings_.credentials);
@@ -340,7 +340,7 @@ BiliDock::BiliDock(QWidget *parent)
 BiliDock::~BiliDock()
 {
 	// OBS is closing: fail running requests now instead of waiting out their timeouts.
-	bili::httpAbortAll();
+	bili::httpBeginShutdown();
 	obs_frontend_remove_event_callback(onFrontendEvent, this);
 	obs_hotkey_unregister(overlayToggleHotkey_);
 	obs_hotkey_unregister(overlayLockHotkey_);
@@ -352,6 +352,9 @@ void BiliDock::onFrontendEvent(enum obs_frontend_event event, void *data)
 {
 	auto *dock = static_cast<BiliDock *>(data);
 	switch (event) {
+	case OBS_FRONTEND_EVENT_STREAMING_STARTED:
+		dock->broadcast_.streamStarted();
+		break;
 	case OBS_FRONTEND_EVENT_STREAMING_STOPPED:
 		dock->onStreamingStopped();
 		break;
@@ -365,51 +368,45 @@ void BiliDock::onFrontendEvent(enum obs_frontend_event event, void *data)
 
 void BiliDock::onStreamingStopped()
 {
-	if (exiting_)
+	const auto action = broadcast_.streamStopped(settings_.autoStopLive, settings_.autoStartStreaming);
+	if (broadcast_.exiting())
 		return;
-	if (stoppingStream_) {
-		stoppingStream_ = false;
-		if (restartStream_) {
-			restartStream_ = false;
-			updateControls();
-			if (live_ && settings_.autoStartStreaming)
-				obs_frontend_streaming_start();
-		}
-		return;
-	}
-	if (!settings_.autoStopLive)
-		return;
-	if (qrDialog_ && busy_) {
-		qrDialog_->reject();
-		return;
-	}
-	if (!live_ && !startPending_)
-		return;
-	if (busy_)
-		pendingStop_ = true;
-	else
+	updateControls();
+	switch (action) {
+	case BroadcastState::Action::Restart:
+		obs_frontend_streaming_start();
+		break;
+	case BroadcastState::Action::Stop:
 		stopLive();
+		break;
+	case BroadcastState::Action::CancelVerification:
+		if (qrDialog_)
+			qrDialog_->reject();
+		break;
+	case BroadcastState::Action::None:
+		break;
+	}
 }
 
 void BiliDock::onExit()
 {
-	if (exiting_)
+	if (broadcast_.exiting())
 		return;
-	exiting_ = true;
+	const bool stop = broadcast_.beginExit(settings_.autoStopLive);
 	++session_;
+	bili::httpBeginShutdown();
+	if (stop && room_.roomId != 0) {
+		// Survives dock destruction. Capture the account, never the widget or its settings.
+		broadcasts_.finishOnExit([api = api_, roomId = room_.roomId]() {
+			const auto result = api->stopLive(roomId);
+			if (!result.ok())
+				obs_log(LOG_WARNING, "stopLive on exit failed (code %d)", result.code);
+		});
+	}
 	closeQrDialog();
-	restartStream_ = false;
 	danmaku_->stop();
 	overlay_->hide();
 	persist(); // picks up hotkeys changed in OBS's settings
-	// The event loop is going away, so end the broadcast synchronously. A start still in flight may have gone
-	// live on the server already; ending a broadcast that never started is harmless.
-	if ((live_ || startPending_) && settings_.autoStopLive && room_.roomId != 0) {
-		const ApiResult result = api_->stopLive(room_.roomId, kExitStopTimeoutSeconds);
-		if (!result.ok())
-			obs_log(LOG_WARNING, "stopLive on exit failed: %d %s", result.code,
-				result.message.toUtf8().constData());
-	}
 }
 
 /* UI construction */
@@ -583,7 +580,7 @@ QWidget *BiliDock::buildMainPage()
 
 	liveButton_ = new QPushButton(T("Live.Start"), roomPanel_);
 	liveButton_->setObjectName(QStringLiteral("bililivePrimary"));
-	connect(liveButton_, &QPushButton::clicked, this, [this]() { live_ ? stopLive() : startLive(); });
+	connect(liveButton_, &QPushButton::clicked, this, [this]() { broadcast_.live() ? stopLive() : startLive(); });
 
 	status_ = new QLabel(roomPanel_);
 	status_->setTextFormat(Qt::PlainText);
@@ -651,7 +648,7 @@ QToolButton *BiliDock::buildMenuButton()
 
 	connect(menu->addAction(T("Menu.ShowDock")), &QAction::triggered, this, &BiliDock::showDock);
 	liveAction_ = menu->addAction(T("Live.Start"));
-	connect(liveAction_, &QAction::triggered, this, [this]() { live_ ? stopLive() : startLive(); });
+	connect(liveAction_, &QAction::triggered, this, [this]() { broadcast_.live() ? stopLive() : startLive(); });
 	menu->addSeparator();
 	const auto addToggle = [this, menu](const char *key, bool PluginSettings::*field) {
 		QAction *action = menu->addAction(T(key));
@@ -668,6 +665,7 @@ QToolButton *BiliDock::buildMenuButton()
 	addToggle("Menu.ShowGifts", &PluginSettings::showGifts);
 	menu->addSeparator();
 	menu->addMenu(buildOverlayMenu(menu));
+	connect(menu->addAction(T("Metrics.Title")), &QAction::triggered, this, &BiliDock::showChatStats);
 	menu->addSeparator();
 	connect(menu->addAction(T("Menu.OpenRoom")), &QAction::triggered, this, [this]() {
 		if (room_.roomId != 0)
@@ -808,6 +806,13 @@ QMenu *BiliDock::buildOverlayMenu(QWidget *parent)
 void BiliDock::createOverlay()
 {
 	overlay_ = std::make_unique<DanmakuOverlay>();
+	connect(overlay_.get(), &DanmakuOverlay::frameRendered, this,
+		[this](qint64 ns, qint64, int permille) { chatStats_.prepared(ns, permille, danmaku::steadyNs()); });
+	connect(overlay_.get(), &DanmakuOverlay::framePainted, this, [this](qint64 ns, qint64 received) {
+		const auto now = danmaku::steadyNs();
+		chatStats_.interval(danmaku::ChatStats::Paint, now - ns, now);
+		chatStats_.interval(danmaku::ChatStats::Overlay, received, now);
+	});
 	overlay_->setHint(T("Overlay.Hint"));
 	overlay_->setBackgroundOpacity(settings_.overlayOpacity);
 	overlay_->setFontPixelSize(settings_.overlayFontSize);
@@ -911,6 +916,8 @@ void BiliDock::onOverlayHotkey(void *data, obs_hotkey_id id, obs_hotkey_t *, boo
 
 void BiliDock::logout()
 {
+	if (broadcast_.busy())
+		return;
 	closeQrDialog();
 	// Invalidate the session server-side with the old cookies.
 	const auto previous = api_;
@@ -925,7 +932,7 @@ void BiliDock::logout()
 	accountLabel_->clear();
 	areas_.clear();
 	clearRoom();
-	setBusy(false);
+	finishOperation();
 	pages_->setCurrentIndex(0);
 	showLoginStatus({});
 }
@@ -934,6 +941,7 @@ void BiliDock::clearRoom()
 {
 	danmaku_->stop();
 	room_ = {};
+	broadcast_.reset();
 	setLive(false);
 	feedTimer_.stop();
 	feedClock_.invalidate();
@@ -947,6 +955,8 @@ void BiliDock::clearRoom()
 	roomPanel_->hide();
 	noRoomPanel_->hide();
 	resetStats();
+	chatStats_.reset(danmaku::steadyNs());
+	pendingReceipts_.clear();
 	pendingAll_.clear();
 	pendingGifts_.clear();
 	pendingSuperChats_.clear();
@@ -972,17 +982,14 @@ void BiliDock::resetPending()
 	setPendingSend({});
 	echoExpiry_.stop();
 	localEchoes_.clear();
-	restartStream_ = false;
 	coverButton_->setEnabled(true);
 	sendButton_->setEnabled(room_.roomId != 0);
-	pendingStop_ = false;
-	startPending_ = false;
 }
 
 void BiliDock::loadAccount()
 {
 	// Refresh while going live, ending or face-verifying would clobber that operation's state.
-	if (!settings_.credentials.loggedIn() || busy_ || restartStream_ || exiting_)
+	if (!settings_.credentials.loggedIn() || !broadcast_.load())
 		return;
 
 	struct AccountLoad {
@@ -994,7 +1001,7 @@ void BiliDock::loadAccount()
 	session_++;
 	resetPending();
 	pages_->setCurrentIndex(1);
-	setBusy(true, T("Status.Loading"));
+	showStatus(T("Status.Loading"));
 	const auto api = api_;
 	runForAccount(
 		[api]() {
@@ -1009,7 +1016,7 @@ void BiliDock::loadAccount()
 			return load;
 		},
 		[this](const AccountLoad &load) {
-			setBusy(false, QString());
+			finishOperation();
 			if (load.user.result.code == bili::kNotLoggedIn ||
 			    (load.user.result.ok() && !load.user.loggedIn)) {
 				logout();
@@ -1055,7 +1062,7 @@ void BiliDock::loadAccount()
 				settings_.areaId = room_.areaId;
 			populateAreas();
 			// get_info lags behind a broadcast this dock just started; don't drop a live state OBS is streaming.
-			setLive(room_.liveStatus == 1 || (live_ && obs_frontend_streaming_active()));
+			setLive(room_.liveStatus == 1 || (broadcast_.live() && obs_frontend_streaming_active()));
 			danmaku_->start(room_.roomId);
 		});
 }
@@ -1111,7 +1118,7 @@ void BiliDock::populateChildAreas(int selectAreaId)
 
 void BiliDock::startLive()
 {
-	if (busy_ || exiting_ || live_ || room_.roomId == 0)
+	if (broadcast_.busy() || broadcast_.live() || room_.roomId == 0)
 		return;
 	const int areaId = childArea_->currentData().toInt();
 	if (areaId <= 0) {
@@ -1125,6 +1132,8 @@ void BiliDock::startLive()
 
 void BiliDock::submitStart(int areaId, bool verified)
 {
+	if (!broadcast_.start(verified))
+		return;
 	struct StartLoad {
 		ApiResult title;
 		bili::StartLiveResult start;
@@ -1134,9 +1143,8 @@ void BiliDock::submitStart(int areaId, bool verified)
 	const bool titleChanged = !verified && !title.isEmpty() && title != room_.title;
 	const qint64 roomId = room_.roomId;
 	const auto api = api_;
-	setBusy(true, T("Live.Starting"));
-	startPending_ = true;
-	runForAccount(
+	showStatus(T("Live.Starting"));
+	runBroadcast(
 		[api, roomId, areaId, title, titleChanged]() {
 			StartLoad load;
 			load.title.code = 0;
@@ -1146,7 +1154,6 @@ void BiliDock::submitStart(int areaId, bool verified)
 			return load;
 		},
 		[this, title, titleChanged, areaId, verified](const StartLoad &load) {
-			startPending_ = false;
 			if (titleChanged) {
 				if (load.title.ok())
 					room_.title = title;
@@ -1156,37 +1163,36 @@ void BiliDock::submitStart(int areaId, bool verified)
 
 			const bili::StartLiveResult &start = load.start;
 			if (start.needsVerification()) {
-				if (pendingStop_ || live_)
-					setBusy(false);
+				if (broadcast_.stopPending() || broadcast_.live())
+					finishOperation();
 				else if (verified)
-					setBusy(false, T("Face.Repeated"));
-				else
+					finishOperation(T("Face.Repeated"));
+				else if (broadcast_.verify())
 					beginFaceAuth(start, areaId);
 				return;
 			}
 			if (!start.result.ok()) {
-				setBusy(false, QString());
+				finishOperation();
 				appendError(start.result);
 				return;
 			}
 
 			setLive(true);
-			if (pendingStop_ && settings_.autoStopLive) {
-				setBusy(false);
+			if (broadcast_.stopPending() && settings_.autoStopLive) {
+				finishOperation();
 				return;
 			}
 			if (!applyStreamTarget(start.server, start.streamKey)) {
-				setBusy(false, T("Live.TargetFailed"));
+				finishOperation(T("Live.TargetFailed"));
 				return;
 			}
-			setBusy(false, T("Live.Started"));
+			finishOperation(T("Live.Started"));
 			appendSystem(T("Live.Started"), kColorSystem);
 			if (!settings_.autoStartStreaming)
 				return;
 			if (obs_frontend_streaming_active()) {
 				// The running stream still goes to the previous address; restart it on the new one.
-				stoppingStream_ = true;
-				restartStream_ = true;
+				broadcast_.switchTarget();
 				updateControls();
 				obs_frontend_streaming_stop();
 			} else {
@@ -1197,46 +1203,44 @@ void BiliDock::submitStart(int areaId, bool verified)
 
 void BiliDock::stopLive()
 {
-	if (busy_ || exiting_ || room_.roomId == 0)
+	const bool streaming = obs_frontend_streaming_active();
+	const bool switching = broadcast_.phase() == BroadcastState::Phase::SwitchingTarget;
+	if (room_.roomId == 0 || !broadcast_.stop(streaming))
 		return;
-	setBusy(true, T("Live.Stopping"));
-	restartStream_ = false;
-	if (obs_frontend_streaming_active()) {
-		stoppingStream_ = true;
+	showStatus(T("Live.Stopping"));
+	if (streaming && !switching)
 		obs_frontend_streaming_stop();
-	}
 
 	const qint64 roomId = room_.roomId;
 	const auto api = api_;
-	runForAccount([api, roomId]() { return api->stopLive(roomId); },
-		      [this](const ApiResult &result) {
-			      if (!result.ok()) {
-				      setBusy(false, QString());
-				      appendError(result);
-				      return;
-			      }
-			      setLive(false);
-			      setBusy(false, T("Live.Stopped"));
-			      appendSystem(T("Live.Stopped"), kColorSystem);
-		      });
+	runBroadcast([api, roomId]() { return api->stopLive(roomId); },
+		     [this](const ApiResult &result) {
+			     if (!result.ok()) {
+				     finishOperation();
+				     appendError(result);
+				     return;
+			     }
+			     setLive(false);
+			     finishOperation(T("Live.Stopped"));
+			     appendSystem(T("Live.Stopped"), kColorSystem);
+		     });
 }
 
 void BiliDock::loadCover(const QString &url)
 {
 	const quint64 revision = ++coverRevision_;
+	const qint64 roomId = room_.roomId;
+	coverButton_->setEnabled(!uploadingCoverRooms_.contains(roomId));
 	coverButton_->setIcon(QIcon());
 	coverButton_->setText(T("Cover.Upload"));
-	if (url.isEmpty())
+	if (roomId == 0 || url.isEmpty())
 		return;
 	const auto api = api_;
 	// hdslb resizes on the fly; a small copy is plenty for the thumbnail.
 	const QString small = url + QStringLiteral("@320w.jpg");
-	runForAccount([api, small]() { return api->downloadImage(small); },
-		      [this, revision](const QByteArray &data) {
-			      if (revision != coverRevision_)
-				      return;
-			      const QImage image = QImage::fromData(data);
-			      if (!image.isNull())
+	runForAccount([api, small]() { return cover::decodeThumbnail(api->downloadImage(small), kCoverSize); },
+		      [this, revision, roomId](const QImage &image) {
+			      if (revision == coverRevision_ && roomId == room_.roomId && !image.isNull())
 				      setCoverImage(image);
 		      });
 }
@@ -1249,36 +1253,51 @@ void BiliDock::setCoverImage(const QImage &image)
 
 void BiliDock::chooseCover()
 {
-	if (room_.roomId == 0 || !coverButton_->isEnabled())
+	const qint64 roomId = room_.roomId;
+	const quint64 session = session_;
+	const quint64 revision = coverRevision_;
+	const auto current = [this, roomId, session, revision]() {
+		return !broadcast_.exiting() && session == session_ && roomId == room_.roomId &&
+		       revision == coverRevision_;
+	};
+	if (broadcast_.exiting() || broadcast_.busy() || !roomId || !coverButton_->isEnabled() ||
+	    uploadingCoverRooms_.contains(roomId))
 		return;
 	const QString path = QFileDialog::getOpenFileName(this, T("Cover.Choose"), QString(), T("Cover.Filter"));
-	if (path.isEmpty())
+	if (path.isEmpty() || !current() || !coverButton_->isEnabled())
 		return;
-	QImage image(path);
-	if (image.isNull()) {
-		appendSystem(T("Cover.Invalid").arg(path), kColorError);
-		return;
-	}
-	if (image.width() > kCoverMaxWidth)
-		image = image.scaledToWidth(kCoverMaxWidth, Qt::SmoothTransformation);
-	QByteArray jpeg;
-	QBuffer buffer(&jpeg);
-	buffer.open(QIODevice::WriteOnly);
-	image.convertToFormat(QImage::Format_RGB888).save(&buffer, "JPG", 90);
 
 	coverButton_->setEnabled(false);
-	appendSystem(T("Cover.Uploading"));
-	const auto api = api_;
-	runForAccount([api, jpeg]() { return api->uploadCover(jpeg, "image/jpeg"); },
-		      [this, image](const ApiResult &result) {
-			      coverButton_->setEnabled(true);
-			      if (!result.ok()) {
-				      appendError(result);
+	// Recheck the room after decoding, before submitting the irreversible API request.
+	runForAccount([path]() { return cover::prepareUpload(path, kCoverMaxWidth, kCoverSize); },
+		      [this, path, roomId, current](const cover::Upload &upload) {
+			      if (!current())
+				      return;
+			      if (upload.jpeg.isEmpty()) {
+				      coverButton_->setEnabled(true);
+				      appendSystem(T("Cover.Invalid").arg(path), kColorError);
 				      return;
 			      }
-			      ++coverRevision_; // an old thumbnail may still be downloading
-			      setCoverImage(image);
-			      appendSystem(T("Cover.Uploaded"), kColorSystem);
+			      uploadingCoverRooms_.append(roomId);
+			      appendSystem(T("Cover.Uploading"));
+			      // Always release the room after a refresh. Only the originating view gets the result.
+			      runner_.run([api = api_,
+					   jpeg = upload.jpeg]() { return api->uploadCover(jpeg, "image/jpeg"); },
+					  [this, roomId, current, image = upload.thumbnail](const ApiResult &result) {
+						  uploadingCoverRooms_.removeOne(roomId);
+						  if (broadcast_.exiting() || roomId != room_.roomId)
+							  return;
+						  coverButton_->setEnabled(true);
+						  if (!current())
+							  return;
+						  if (!result.ok()) {
+							  appendError(result);
+							  return;
+						  }
+						  ++coverRevision_; // invalidate any outstanding thumbnail
+						  setCoverImage(image);
+						  appendSystem(T("Cover.Uploaded"), kColorSystem);
+					  });
 		      });
 }
 
@@ -1381,7 +1400,7 @@ void BiliDock::sendDanmaku()
 
 void BiliDock::setLive(bool live)
 {
-	live_ = live;
+	broadcast_.observe(live);
 	liveButton_->setText(T(live ? "Live.Stop" : "Live.Start"));
 	liveButton_->setProperty("live", live);
 	repolish(liveButton_);
@@ -1394,26 +1413,30 @@ void BiliDock::setLive(bool live)
 
 void BiliDock::updateControls()
 {
-	parentArea_->setEnabled(!live_ && !busy_);
-	childArea_->setEnabled(!live_ && !busy_);
-	titleEdit_->setEnabled(!busy_);
-	liveButton_->setEnabled(!busy_ && room_.roomId != 0);
+	parentArea_->setEnabled(!broadcast_.live() && !broadcast_.busy());
+	childArea_->setEnabled(!broadcast_.live() && !broadcast_.busy());
+	titleEdit_->setEnabled(!broadcast_.busy());
+	liveButton_->setEnabled((!broadcast_.busy() || broadcast_.canStop()) && room_.roomId != 0);
 	liveAction_->setEnabled(liveButton_->isEnabled());
-	logoutAction_->setEnabled(settings_.credentials.loggedIn() && !busy_ && !restartStream_);
+	logoutAction_->setEnabled(settings_.credentials.loggedIn() && !broadcast_.busy());
 }
 
-void BiliDock::setBusy(bool busy, const QString &status)
+void BiliDock::showStatus(const QString &status)
 {
-	busy_ = busy;
 	updateControls();
 	status_->setText(status);
 	status_->setVisible(!status.isEmpty());
-	if (busy || !pendingStop_)
+}
+
+void BiliDock::finishOperation(const QString &status)
+{
+	const bool stop = broadcast_.finish();
+	showStatus(status);
+	if (!stop)
 		return;
-	// OBS stopped streaming during the operation that just ended. Queued: the caller still finishes it first.
-	pendingStop_ = false;
-	QTimer::singleShot(0, this, [this, session = session_]() {
-		if (session == session_ && !exiting_ && live_ && settings_.autoStopLive &&
+	// A refresh/start callback must finish updating the room before applying a deferred OBS stop.
+	QTimer::singleShot(0, this, [this, session = session_, roomId = room_.roomId]() {
+		if (session == session_ && roomId == room_.roomId && broadcast_.canStop() && settings_.autoStopLive &&
 		    !obs_frontend_streaming_active())
 			stopLive();
 	});
@@ -1439,6 +1462,7 @@ void BiliDock::onLiveEvent(const LiveEvent &event)
 	const QString user = span(kColorUser, event.user);
 	switch (event.kind) {
 	case LiveEvent::Kind::Danmaku: {
+		chatStats_.received(event.receipt, event.serverMs, danmaku::steadyNs());
 		const QString medal = event.medal.isEmpty() ? QString() : medalBadge(event);
 		const bool anchor = user_.uid != 0 && event.uid == user_.uid;
 		const char *nameColor = anchor ? "#fb7299" : event.guardLevel ? "#7ec8ff" : kColorUser;
@@ -1446,7 +1470,7 @@ void BiliDock::onLiveEvent(const LiveEvent &event)
 			break; // HTTP already confirmed this row
 		appendLine(medal + identityBadges(event, user_.uid) + span(nameColor, event.user) +
 				   span(kColorUser, QStringLiteral("：")) + event.text.toHtmlEscaped(),
-			   FeedKind::Plain, chatMessage(event, user_.uid, event.text));
+			   FeedKind::Plain, chatMessage(event, user_.uid, event.text), event.receipt.steady);
 		break;
 	}
 	case LiveEvent::Kind::Gift: {
@@ -1520,13 +1544,18 @@ void BiliDock::onLiveEvent(const LiveEvent &event)
 		updateStats();
 		break;
 	case LiveEvent::Kind::LiveStarted:
-		if (!live_)
+		if (broadcast_.phase() == BroadcastState::Phase::Verifying) {
+			closeQrDialog();
+			finishOperation();
+		}
+		if (!broadcast_.live())
 			setLive(true);
 		break;
 	case LiveEvent::Kind::LiveEnded:
-		if (live_ && !busy_) {
+		if (broadcast_.live()) {
 			setLive(false);
-			appendSystem(T("Event.LiveEnded"), kColorError);
+			if (broadcast_.phase() != BroadcastState::Phase::Stopping)
+				appendSystem(T("Event.LiveEnded"), kColorError);
 		}
 		break;
 	case LiveEvent::Kind::Warning:
@@ -1568,7 +1597,7 @@ bool BiliDock::takeLocalEcho(const LiveEvent &event)
 	return false;
 }
 
-void BiliDock::appendLine(const QString &html, FeedKind kind, const QString &overlayHtml)
+void BiliDock::appendLine(const QString &html, FeedKind kind, const QString &overlayHtml, qint64 receivedNs)
 {
 	// Cards (Super Chats, guards) are tables, which always start a new block; a time stamp in front of one would
 	// sit alone on its own line.
@@ -1577,6 +1606,9 @@ void BiliDock::appendLine(const QString &html, FeedKind kind, const QString &ove
 				    : span(kColorTime, QDateTime::currentDateTime().toString(QStringLiteral("HH:mm"))) +
 					      QStringLiteral("&nbsp;") + html;
 	pendingAll_.append(row);
+	if (pendingReceipts_.size() >= kFeedMaxLines)
+		pendingReceipts_.removeFirst();
+	pendingReceipts_.append(receivedNs);
 	if (kind != FeedKind::Plain)
 		pendingGifts_.append(row);
 	if (kind == FeedKind::SuperChat)
@@ -1587,7 +1619,7 @@ void BiliDock::appendLine(const QString &html, FeedKind kind, const QString &ove
 		const qint64 since = feedClock_.isValid() ? feedClock_.elapsed() : kFeedFlushMs;
 		feedTimer_.start(static_cast<int>(qBound(qint64(0), kFeedFlushMs - since, qint64(kFeedFlushMs))));
 	}
-	overlay_->appendLine(overlayHtml.isEmpty() ? html : overlayHtml);
+	overlay_->appendLine(overlayHtml.isEmpty() ? html : overlayHtml, receivedNs);
 }
 
 void BiliDock::flushFeeds()
@@ -1615,6 +1647,10 @@ void BiliDock::flushFeeds()
 			bar->setValue(bar->maximum());
 	};
 	flush(feedAll_, pendingAll_);
+	const auto written = danmaku::steadyNs();
+	for (const auto received : pendingReceipts_)
+		chatStats_.interval(danmaku::ChatStats::Panel, received, written);
+	pendingReceipts_.clear();
 	flush(feedGifts_, pendingGifts_);
 	flush(feedSuperChats_, pendingSuperChats_);
 }

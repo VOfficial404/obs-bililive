@@ -26,6 +26,12 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 
 #include <QMainWindow>
 
+#include <memory>
+
+namespace {
+std::unique_ptr<bililive::BroadcastQueue> broadcasts;
+} // namespace
+
 OBS_DECLARE_MODULE()
 OBS_MODULE_USE_DEFAULT_LOCALE(PLUGIN_NAME, "en-US")
 
@@ -39,10 +45,13 @@ bool obs_module_load(void)
 	curl_global_init(CURL_GLOBAL_DEFAULT);
 
 	auto *mainWindow = static_cast<QMainWindow *>(obs_frontend_get_main_window());
-	auto *dock = new bililive::BiliDock(mainWindow);
+	broadcasts = std::make_unique<bililive::BroadcastQueue>();
+	auto *dock = new bililive::BiliDock(*broadcasts, mainWindow);
 	if (!obs_frontend_add_dock_by_id("obs-bililive", obs_module_text("Dock.Title"), dock)) {
 		obs_log(LOG_ERROR, "failed to register the dock");
 		delete dock;
+		broadcasts.reset();
+		curl_global_cleanup();
 		return false;
 	}
 
@@ -52,6 +61,8 @@ bool obs_module_load(void)
 
 void obs_module_unload(void)
 {
+	bililive::bili::httpBeginShutdown();
+	broadcasts.reset(); // no background request may outlive libcurl or the plugin
 	curl_global_cleanup();
 	obs_log(LOG_INFO, "plugin unloaded");
 }

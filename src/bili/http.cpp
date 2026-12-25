@@ -23,6 +23,7 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 #include <QElapsedTimer>
 
 #include <atomic>
+#include <chrono>
 
 namespace bililive::bili {
 
@@ -33,7 +34,14 @@ constexpr qsizetype kMaxResponseBytes = 16 * 1024 * 1024;
 constexpr long kConnectTimeoutSeconds = 5;
 constexpr long kMaxRedirects = 3;
 
-std::atomic<bool> g_aborted{false};
+constexpr qint64 kShutdownBudgetMs = 2000;
+std::atomic<qint64> g_shutdownDeadline{0};
+
+qint64 monotonicMs()
+{
+	using namespace std::chrono;
+	return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
+}
 
 size_t appendBody(char *data, size_t size, size_t count, void *userData)
 {
@@ -45,9 +53,10 @@ size_t appendBody(char *data, size_t size, size_t count, void *userData)
 	return bytes;
 }
 
-int checkAborted(void *, curl_off_t, curl_off_t, curl_off_t, curl_off_t)
+int checkAborted(void *context, curl_off_t, curl_off_t, curl_off_t, curl_off_t)
 {
-	return g_aborted.load(std::memory_order_relaxed) ? 1 : 0;
+	const qint64 deadline = g_shutdownDeadline.load(std::memory_order_relaxed);
+	return deadline && (!static_cast<const HttpRequest *>(context)->finishOnExit || monotonicMs() >= deadline);
 }
 
 size_t collectHeader(char *data, size_t size, size_t count, void *userData)
@@ -101,6 +110,12 @@ void parseSetCookieHeader(const QByteArray &line, QHash<QByteArray, QByteArray> 
 HttpResponse httpPerform(const HttpRequest &request)
 {
 	HttpResponse response;
+	const qint64 deadline = g_shutdownDeadline.load(std::memory_order_relaxed);
+	const qint64 remainingMs = deadline ? deadline - monotonicMs() : 0;
+	if (deadline && (!request.finishOnExit || remainingMs <= 0)) {
+		response.error = QStringLiteral("Shutting down");
+		return response;
+	}
 	const bool login = request.redirects == RedirectPolicy::BilibiliLogin;
 	if (login && !isBilibiliHttps(request.url.constData())) {
 		response.error = QStringLiteral("Invalid Bilibili login URL");
@@ -136,8 +151,12 @@ HttpResponse httpPerform(const HttpRequest &request)
 	curl_easy_setopt(curl, CURLOPT_MAXREDIRS, kMaxRedirects);
 	curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
 	curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, kConnectTimeoutSeconds);
-	curl_easy_setopt(curl, CURLOPT_TIMEOUT, request.timeoutSeconds);
+	if (deadline)
+		curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, static_cast<long>(remainingMs));
+	else
+		curl_easy_setopt(curl, CURLOPT_TIMEOUT, request.timeoutSeconds);
 	curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
+	curl_easy_setopt(curl, CURLOPT_XFERINFODATA, &request);
 	curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, checkAborted);
 	curl_easy_setopt(curl, CURLOPT_ERRORBUFFER, errorBuffer);
 	curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, appendBody);
@@ -219,9 +238,10 @@ HttpResponse httpPerform(const HttpRequest &request)
 	return response;
 }
 
-void httpAbortAll()
+void httpBeginShutdown()
 {
-	g_aborted.store(true, std::memory_order_relaxed);
+	qint64 expected = 0;
+	g_shutdownDeadline.compare_exchange_strong(expected, monotonicMs() + kShutdownBudgetMs);
 }
 
 } // namespace bililive::bili

@@ -24,6 +24,8 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 #include <QGuiApplication>
 #include <QMouseEvent>
 #include <QPainter>
+#include <QPaintEvent>
+#include <QRegion>
 #include <QScreen>
 #include <QSizeGrip>
 #include <QTextDocument>
@@ -36,6 +38,7 @@ namespace bililive {
 namespace {
 
 constexpr size_t kMaxLines = 100;
+constexpr int kBleed = 4; // glyph overhang and outline
 constexpr int kMargin = 10;
 constexpr int kSpacing = 3;
 constexpr int kRadius = 8;
@@ -94,9 +97,9 @@ DanmakuOverlay::DanmakuOverlay(QWidget *parent)
 
 DanmakuOverlay::~DanmakuOverlay() = default;
 
-void DanmakuOverlay::appendLine(const QString &html)
+void DanmakuOverlay::appendLine(const QString &html, qint64 receivedNs)
 {
-	lines_.push_back({html, nullptr, clock_.elapsed()});
+	lines_.push_back({html, nullptr, clock_.elapsed(), isVisible() ? receivedNs : 0, {}});
 	while (lines_.size() > kMaxLines)
 		lines_.pop_front();
 	scheduleRender();
@@ -119,13 +122,19 @@ void DanmakuOverlay::setHeader(const QString &text)
 
 void DanmakuOverlay::setHint(const QString &text)
 {
-	hint_ = {muted(text), nullptr};
+	const QString html = muted(text);
+	if (html == hint_.html)
+		return;
+	hint_ = {html, nullptr};
 	scheduleRender();
 }
 
 void DanmakuOverlay::setPendingSend(const QString &text)
 {
-	pendingSend_ = {muted(text), nullptr};
+	const QString html = muted(text);
+	if (html == pendingSend_.html)
+		return;
+	pendingSend_ = {html, nullptr};
 	scheduleRender();
 }
 
@@ -177,9 +186,19 @@ void DanmakuOverlay::setFontPixelSize(int pixels)
 	scheduleRender();
 }
 
-void DanmakuOverlay::paintEvent(QPaintEvent *)
+void DanmakuOverlay::paintEvent(QPaintEvent *event)
 {
+	// Also catches scale changes without a resize on Qt versions before DevicePixelRatioChange.
+	if (devicePixelRatioF() != frameRatio_)
+		scheduleRender();
+	QElapsedTimer paintTime;
+	paintTime.start();
+	qint64 receivedNs = 0;
 	QPainter painter(this);
+	painter.setClipRegion(event->region());
+	painter.setCompositionMode(QPainter::CompositionMode_Source);
+	painter.fillRect(event->rect(), Qt::transparent);
+	painter.setCompositionMode(QPainter::CompositionMode_SourceOver);
 	// Locked, the window itself is invisible: only the per-line strips and the text show over the game.
 	if (!locked_) {
 		painter.setRenderHint(QPainter::Antialiasing);
@@ -189,7 +208,22 @@ void DanmakuOverlay::paintEvent(QPaintEvent *)
 		painter.setPen(pen);
 		painter.drawRoundedRect(QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5), kRadius, kRadius);
 	}
-	painter.drawImage(0, 0, text_);
+	painter.setRenderHint(QPainter::Antialiasing);
+	painter.setPen(Qt::NoPen);
+	painter.setBrush(QColor(0, 0, 0, frameOpacity_ * 255 / 100));
+	for (Row &row : frame_) {
+		if (!event->region().intersects(row.bounds()))
+			continue;
+		painter.setOpacity(row.opacity);
+		if (frameOpacity_ && !row.band.isEmpty())
+			painter.drawRoundedRect(row.band, kBandRadius, kBandRadius);
+		painter.drawImage(row.origin, row.bitmap);
+		if (row.receivedNs && (!receivedNs || row.receivedNs < receivedNs))
+			receivedNs = row.receivedNs;
+		row.receivedNs = 0;
+	}
+	painter.end();
+	emit framePainted(paintTime.nsecsElapsed(), receivedNs);
 }
 
 void DanmakuOverlay::mousePressEvent(QMouseEvent *event)
@@ -205,6 +239,8 @@ void DanmakuOverlay::mousePressEvent(QMouseEvent *event)
 void DanmakuOverlay::moveEvent(QMoveEvent *event)
 {
 	QWidget::moveEvent(event);
+	if (frameRatio_ != devicePixelRatioF())
+		scheduleRender();
 	if (isVisible() && !locked_)
 		emit geometryEdited();
 }
@@ -226,6 +262,21 @@ void DanmakuOverlay::showEvent(QShowEvent *event)
 	render();
 }
 
+void DanmakuOverlay::hideEvent(QHideEvent *event)
+{
+	repaintTimer_.stop();
+	fadeTimer_.stop();
+	frame_.clear();
+	frameSize_ = {};
+	for (Line &line : lines_) {
+		line.receivedNs = 0;
+		line.bitmap = {};
+	}
+	for (Line *fixed : {&header_, &hint_, &pendingSend_})
+		fixed->bitmap = {};
+	QWidget::hideEvent(event);
+}
+
 void DanmakuOverlay::applyWindowFlags()
 {
 	Qt::WindowFlags flags = Qt::Tool | Qt::FramelessWindowHint | Qt::WindowStaysOnTopHint |
@@ -242,7 +293,7 @@ bool DanmakuOverlay::applyCaptureAffinity()
 
 void DanmakuOverlay::scheduleRender()
 {
-	// Hidden: keep only the strings; showEvent renders them.
+	// showEvent renders messages accumulated while hidden.
 	if (!isVisible() || repaintTimer_.isActive())
 		return;
 	// A zero timeout fires once the current event batch is handled, so a burst of lines costs one render and a
@@ -253,6 +304,8 @@ void DanmakuOverlay::scheduleRender()
 
 QTextDocument *DanmakuOverlay::layOut(Line &line, qreal width)
 {
+	if (line.document && (line.document->defaultFont() != font_ || line.document->textWidth() != width))
+		line.bitmap = {};
 	if (!line.document) {
 		line.document = std::make_unique<QTextDocument>();
 		line.document->setDocumentMargin(0);
@@ -266,8 +319,46 @@ QTextDocument *DanmakuOverlay::layOut(Line &line, qreal width)
 	return line.document.get();
 }
 
+QRect DanmakuOverlay::Row::bounds() const
+{
+	return QRectF(origin, bitmap.deviceIndependentSize()).united(band).toAlignedRect().adjusted(-1, -1, 1, 1);
+}
+
+void DanmakuOverlay::rasterize(Line &line, QSizeF extent, qreal ratio)
+{
+	const QSize pixels(qCeil((extent.width() + 2 * kBleed) * ratio), qCeil((extent.height() + 2 * kBleed) * ratio));
+	if (line.bitmap.size() == pixels && line.bitmap.devicePixelRatio() == ratio)
+		return;
+
+	QImage text(pixels, QImage::Format_ARGB32_Premultiplied);
+	text.setDevicePixelRatio(ratio);
+	text.fill(Qt::transparent);
+	{
+		QPainter painter(&text);
+		painter.translate(kBleed, kBleed);
+		QAbstractTextDocumentLayout::PaintContext context;
+		context.palette.setColor(QPalette::Text, Qt::white);
+		line.document->documentLayout()->draw(&painter, context);
+	}
+	QImage outline = text;
+	{
+		QPainter painter(&outline);
+		painter.setCompositionMode(QPainter::CompositionMode_SourceIn);
+		painter.fillRect(QRectF(QPointF(), outline.deviceIndependentSize()), QColor(0, 0, 0, 220));
+	}
+	line.bitmap = QImage(pixels, QImage::Format_ARGB32_Premultiplied);
+	line.bitmap.setDevicePixelRatio(ratio);
+	line.bitmap.fill(Qt::transparent);
+	QPainter painter(&line.bitmap);
+	for (const QPoint &offset : kOutline)
+		painter.drawImage(offset, outline);
+	painter.drawImage(0, 0, text);
+}
+
 void DanmakuOverlay::render()
 {
+	QElapsedTimer elapsed;
+	elapsed.start();
 	repaintTimer_.stop();
 	fadeTimer_.stop();
 	if (!isVisible())
@@ -283,15 +374,38 @@ void DanmakuOverlay::render()
 	const qreal width = qMax(1, this->width() - 2 * kMargin);
 	const qreal lineWidth = qMax<qreal>(1, width - 2 * kBandPadX);
 	const qreal height = this->height() - 2 * kMargin;
-	std::vector<QTextDocument *> top;
+	const qreal ratio = devicePixelRatioF();
+	std::vector<Row> next;
+	next.reserve(frame_.size() + 3);
 	qreal used = 0;
+	qint64 receivedNs = 0;
+	const auto place = [&](Line &line, bool chat, qreal opacity) {
+		const qreal y = kMargin + used;
+		const qreal h = line.document->size().height();
+		const qreal padX = chat ? kBandPadX : 0;
+		const qreal padY = chat ? kBandPadY : 0;
+		used += h + 2 * padY + kSpacing;
+		if (y >= this->height() || this->width() <= kMargin) {
+			line.bitmap = {};
+			return;
+		}
+		const qreal w = qMin(line.document->idealWidth(), chat ? lineWidth : width);
+		// Even an oversized wrapped message only needs the part inside the viewport.
+		rasterize(line, QSizeF(w, qMin(h, this->height() - y)), ratio);
+		const QRectF band = chat ? QRectF(kMargin, y, w + 2 * padX, h + 2 * padY) : QRectF();
+		next.push_back({line.bitmap, QPointF(kMargin + padX - kBleed, y + padY - kBleed), band, opacity,
+				line.receivedNs});
+		if (line.receivedNs && (!receivedNs || line.receivedNs < receivedNs))
+			receivedNs = line.receivedNs;
+	};
 	for (Line *fixed : {&header_, &hint_, &pendingSend_}) {
 		if (fixed->html.isEmpty() || (fixed == &hint_ && locked_))
 			continue;
-		top.push_back(layOut(*fixed, width));
-		used += top.back()->size().height() + kSpacing;
+		layOut(*fixed, width);
+		place(*fixed, false, 1);
 	}
 
+	const qreal fixedHeight = used;
 	// Select the newest lines that fit without dropping history when the layout changes.
 	size_t first = lines_.size();
 	while (first > 0) {
@@ -303,87 +417,57 @@ void DanmakuOverlay::render()
 		first--;
 	}
 
-	// The buffers are reused while the size and pixel ratio stay the same; render() runs up to every kRepaintMs.
-	const qreal ratio = devicePixelRatioF();
-	const QSize pixels = size() * ratio;
-	const auto prepare = [&](QImage &image) {
-		if (image.size() != pixels || image.devicePixelRatio() != ratio) {
-			image = QImage(pixels, QImage::Format_ARGB32_Premultiplied);
-			image.setDevicePixelRatio(ratio);
-		}
-		image.fill(Qt::transparent);
-	};
-	// Strip behind each line, as wide as its text: short messages get short strips, like a game's chat box.
-	struct Band {
-		QRectF rect;
-		qreal opacity;
-	};
-	std::vector<Band> bands;
-	bands.reserve(lines_.size() - first);
-
-	prepare(textLayer_);
-	{
-		QPainter painter(&textLayer_);
-		QAbstractTextDocumentLayout::PaintContext context;
-		context.palette.setColor(QPalette::Text, Qt::white);
-		qreal y = kMargin;
-		for (QTextDocument *document : top) {
-			painter.save();
-			painter.translate(kMargin, y);
-			document->documentLayout()->draw(&painter, context);
-			painter.restore();
-			y += document->size().height() + kSpacing;
-		}
-		for (size_t i = first; i < lines_.size(); ++i) {
-			const Line &line = lines_[i];
+	used = fixedHeight;
+	for (size_t i = 0; i < lines_.size(); ++i) {
+		Line &line = lines_[i];
+		if (i < first) {
+			line.bitmap = {};
+		} else {
 			const qint64 fading = fadeMs_ > 0 ? now - line.arrivedMs - fadeMs_ : 0;
-			const qreal opacity = fading > 0 ? qMax<qreal>(0, 1.0 - qreal(fading) / kFadeOutMs) : 1.0;
-			QTextDocument *document = line.document.get();
-			const qreal textHeight = document->size().height();
-			const qreal textWidth = qMin(document->idealWidth(), lineWidth);
-			bands.push_back(
-				{QRectF(kMargin, y, textWidth + 2 * kBandPadX, textHeight + 2 * kBandPadY), opacity});
-			painter.save();
-			painter.setOpacity(opacity);
-			painter.translate(kMargin + kBandPadX, y + kBandPadY);
-			document->documentLayout()->draw(&painter, context);
-			painter.restore();
-			y += textHeight + 2 * kBandPadY + kSpacing;
+			place(line, true, fading > 0 ? 1.0 - qreal(fading) / kFadeOutMs : 1.0);
 		}
+		// A later resize can expose history, but cannot make it a new arrival.
+		line.receivedNs = 0;
 	}
 
-	prepare(outlineLayer_);
-	{
-		QPainter painter(&outlineLayer_);
-		painter.drawImage(0, 0, textLayer_);
-		painter.setCompositionMode(QPainter::CompositionMode_SourceIn);
-		painter.fillRect(QRect(QPoint(0, 0), size()), QColor(0, 0, 0, 220));
-	}
-	prepare(text_);
-	{
-		QPainter painter(&text_);
-		if (opacity_ > 0) {
-			painter.setRenderHint(QPainter::Antialiasing);
-			painter.setPen(Qt::NoPen);
-			painter.setBrush(QColor(0, 0, 0, opacity_ * 255 / 100));
-			for (const Band &band : bands) {
-				painter.setOpacity(band.opacity);
-				painter.drawRoundedRect(band.rect, kBandRadius, kBandRadius);
-			}
-			painter.setOpacity(1.0);
-			painter.setRenderHint(QPainter::Antialiasing, false);
+	QRegion dirty;
+	if (frameSize_ != size() || frameRatio_ != ratio || frameLocked_ != locked_) {
+		dirty = rect();
+	} else {
+		for (size_t i = 0; i < qMax(frame_.size(), next.size()); ++i) {
+			const Row *old = i < frame_.size() ? &frame_[i] : nullptr;
+			const Row *row = i < next.size() ? &next[i] : nullptr;
+			if (old && row && old->bitmap.cacheKey() == row->bitmap.cacheKey() &&
+			    old->origin == row->origin && old->opacity == row->opacity && old->band == row->band &&
+			    (row->band.isEmpty() || frameOpacity_ == opacity_))
+				continue;
+			if (old)
+				dirty += old->bounds();
+			if (row)
+				dirty += row->bounds();
 		}
-		for (const QPoint &offset : kOutline)
-			painter.drawImage(offset, outlineLayer_);
-		painter.drawImage(0, 0, textLayer_);
+		dirty &= rect();
 	}
-	update();
+	frame_ = std::move(next);
+	frameSize_ = size();
+	frameRatio_ = ratio;
+	frameOpacity_ = opacity_;
+	frameLocked_ = locked_;
 
 	// Only visible lines need fade updates.
 	if (fadeMs_ > 0 && first < lines_.size()) {
 		const qint64 untilFade = lines_[first].arrivedMs + fadeMs_ - now;
 		fadeTimer_.start(static_cast<int>(qMax<qint64>(untilFade, kFadeStepMs)));
 	}
+	if (dirty.isEmpty())
+		return;
+	qint64 area = 0;
+	for (const QRect &part : dirty)
+		area += qint64(part.width()) * part.height();
+	const qint64 total = qint64(this->width()) * this->height();
+	const int permille = static_cast<int>((area * 1000 + total / 2) / total);
+	update(dirty);
+	emit frameRendered(elapsed.nsecsElapsed(), receivedNs, permille);
 }
 
 } // namespace bililive

@@ -507,10 +507,17 @@ StartLiveResult BiliApi::startLive(qint64 roomId, int areaId)
 	return start;
 }
 
-ApiResult BiliApi::stopLive(qint64 roomId, long timeoutSeconds)
+ApiResult BiliApi::stopLive(qint64 roomId)
 {
 	const Credentials session = credentials();
-	const LivehimeVersion version = livehimeVersion(timeoutSeconds);
+	// Never spend a second network round trip looking up the client version on the stop path.
+	LivehimeVersion version;
+	{
+		std::lock_guard lock(mutex_);
+		version = livehime_;
+	}
+	if (version.version.isEmpty())
+		version = {kFallbackLivehimeVersion, kFallbackLivehimeBuild};
 	const QString &csrf = session.biliJct;
 
 	// LiveHime signs stopLive without the CSRF fields and appends them afterwards.
@@ -523,7 +530,7 @@ ApiResult BiliApi::stopLive(qint64 roomId, long timeoutSeconds)
 	HttpRequest request = livehimeRequest("https://api.live.bilibili.com/room/v1/Room/stopLive", version, session);
 	request.post = true;
 	request.body = encodeForm(sortedParams(std::move(params)));
-	request.timeoutSeconds = timeoutSeconds;
+	request.finishOnExit = true;
 	return perform(request);
 }
 

@@ -77,6 +77,9 @@ std::optional<LiveEvent> parseDanmaku(const QJsonObject &root)
 
 	LiveEvent event;
 	event.kind = Kind::Danmaku;
+	const auto metadata = info.at(0).toArray();
+	if (metadata.size() > 4)
+		event.serverMs = toInt(metadata.at(4));
 	event.text = info.at(1).toString();
 	event.uid = toInt(userInfo.at(0));
 	event.user = userInfo.at(1).toString();

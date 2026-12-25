@@ -38,6 +38,7 @@ target_sources(
     src/bili/face-auth.cpp
     src/bili/http.cpp
     src/bili/sign.cpp
+    src/broadcast.cpp
     src/danmaku/client.cpp
     src/danmaku/events.cpp
     src/danmaku/packet.cpp
@@ -79,7 +80,9 @@ target_sources(
     src/secret-store.cpp
     src/settings.cpp
     src/stream-control.cpp
+    src/ui/cover-image.cpp
     src/ui/dock.cpp
+    src/ui/dock-stats.cpp
     src/ui/dock-qr.cpp
     src/ui/overlay.cpp
     src/ui/qr-dialog.cpp
@@ -95,7 +98,7 @@ if(ENABLE_TESTS)
   set_target_properties(bililive-tests PROPERTIES AUTOMOC ON)
   add_test(NAME bililive-tests COMMAND bililive-tests)
 
-  foreach(suite IN ITEMS echo face-auth)
+  foreach(suite IN ITEMS broadcast echo face-auth stats)
     add_executable(bililive-${suite}-tests tests/test-${suite}.cpp)
     target_link_libraries(bililive-${suite}-tests PRIVATE bililive-core Qt6::Test)
     set_target_properties(bililive-${suite}-tests PROPERTIES AUTOMOC ON)
@@ -107,4 +110,19 @@ if(ENABLE_TESTS)
   target_link_libraries(bililive-qr-tests PRIVATE Qt6::Test Qt6::Widgets qrcodegen)
   set_target_properties(bililive-qr-tests PROPERTIES AUTOMOC ON)
   add_test(NAME bililive-qr-tests COMMAND bililive-qr-tests -platform offscreen)
+
+  add_executable(bililive-cover-tests tests/test-cover.cpp src/ui/cover-image.cpp)
+  target_include_directories(bililive-cover-tests PRIVATE src)
+  target_link_libraries(bililive-cover-tests PRIVATE Qt6::Test Qt6::Gui)
+  set_target_properties(bililive-cover-tests PROPERTIES AUTOMOC ON)
+  add_test(NAME bililive-cover-tests COMMAND bililive-cover-tests)
+
+  add_executable(bililive-overlay-tests tests/test-overlay.cpp src/ui/overlay.cpp)
+  target_include_directories(bililive-overlay-tests PRIVATE src)
+  target_link_libraries(bililive-overlay-tests PRIVATE Qt6::Test Qt6::Widgets)
+  set_target_properties(bililive-overlay-tests PROPERTIES AUTOMOC ON)
+  foreach(scale IN ITEMS 1 1.5 2)
+    add_test(NAME overlay-${scale} COMMAND bililive-overlay-tests -platform offscreen)
+    set_tests_properties(overlay-${scale} PROPERTIES ENVIRONMENT "QT_SCALE_FACTOR=${scale}")
+  endforeach()
 endif()

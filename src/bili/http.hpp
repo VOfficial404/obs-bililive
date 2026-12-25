@@ -44,6 +44,7 @@ struct HttpRequest {
 	QList<QByteArray> headers;
 	long timeoutSeconds = 15;
 	RedirectPolicy redirects = RedirectPolicy::Https;
+	bool finishOnExit = false; // the room stop request alone can use the shutdown grace period
 };
 
 struct HttpResponse {
@@ -59,7 +60,7 @@ void parseSetCookieHeader(const QByteArray &line, QHash<QByteArray, QByteArray> 
 // Blocking; call from worker threads only.
 HttpResponse httpPerform(const HttpRequest &request);
 
-// Makes every running and future request fail at once; for shutdown, so workers don't hold OBS open.
-void httpAbortAll();
+// Cancel regular requests. All final stops share one short deadline, even when called again.
+void httpBeginShutdown();
 
 } // namespace bililive::bili

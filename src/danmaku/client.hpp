@@ -55,12 +55,12 @@ private:
 	void fetchInfo();
 	void connectToHost();
 	void onConnected();
-	void onReceived(const QList<QByteArray> &batch);
+	void onReceived(const QList<QByteArray> &batch, Receipt receipt);
 	void onDisconnected(const QString &reason);
 	void retry(const QString &reason);
 	void setState(State state, const QString &detail = {});
-	void handlePacket(const Packet &packet);
-	void dispatchPacket(const Packet &packet);
+	void handlePacket(const Packet &packet, Receipt receipt);
+	void dispatchPacket(const Packet &packet, Receipt receipt);
 
 	std::shared_ptr<bili::BiliApi> api_;
 	WssConnection socket_;
