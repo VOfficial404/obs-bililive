@@ -4,6 +4,8 @@
 
 ## [Unreleased]
 
+## [0.10.0]
+
 ### 新增
 
 - 开播遇到身份验证（60043）时，插件在 OBS 内显示二维码。用哔哩哔哩 App 扫码并完成验证后，插件按原分区自动再申请开播一次。保留原有分区认证（60024）。
@@ -205,7 +207,8 @@
 - 在面板里发送弹幕。
 - 简体中文和英文界面。
 
-[Unreleased]: https://github.com/VOfficial404/obs-bililive/compare/0.9.0...HEAD
+[Unreleased]: https://github.com/VOfficial404/obs-bililive/compare/0.10.0...HEAD
+[0.10.0]: https://github.com/VOfficial404/obs-bililive/compare/0.9.0...0.10.0
 [0.9.0]: https://github.com/VOfficial404/obs-bililive/compare/0.8.1...0.9.0
 [0.8.1]: https://github.com/VOfficial404/obs-bililive/compare/0.8.0...0.8.1
 [0.8.0]: https://github.com/VOfficial404/obs-bililive/compare/0.7.1...0.8.0
